@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"net"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -17,6 +18,8 @@ import (
 
 // EngineOptions controls timeouts, concurrency, default Enterprise CA trust, and SSRF guardrails.
 type EngineOptions struct {
+	ProbeRegion        string
+	ProbeRoute         string
 	ProbeTimeout       time.Duration
 	MaxIPsPerTarget    int
 	NetworkPolicy      *security.NetworkPolicy
@@ -134,6 +137,12 @@ func (e *Engine) ScanTargetWithContext(
 		probes = e.runDualTransportTLSProbes(ctx, run, target, ips, sni, pctx)
 	}
 
+	for i := range probes {
+		probes[i].RequireMTLS = target.MTLSProfileID != nil || pctx.ClientCert != nil
+		probes[i].Region = e.opts.ProbeRegion
+		probes[i].Route = e.opts.ProbeRoute
+		probes[i].ClientVersion = runtime.Version()
+	}
 	sort.Slice(probes, func(i, j int) bool {
 		if probes[i].ProbeProfile != probes[j].ProbeProfile {
 			return probes[i].ProbeProfile < probes[j].ProbeProfile

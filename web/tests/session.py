@@ -15,8 +15,12 @@ admin = secrets.token_hex(24)
 api = "http://127.0.0.1:18080"
 web = "http://127.0.0.1:15173"
 env = dict(os.environ, KEYPATH_AUTH_MODE="apikey", KEYPATH_ENV="production",
-           KEYPATH_API_KEYS=f"viewer:{viewer},admin:{admin}", KEYPATH_STORAGE_MODE="memory",
+           KEYPATH_API_KEYS=f"viewer:{viewer},admin:{admin}", KEYPATH_STORAGE_MODE="postgres" if os.getenv("TEST_SESSION_DB") else "memory",
            KEYPATH_HTTP_ADDR="127.0.0.1:18080", KEYPATH_API_METRICS_ADDR="127.0.0.1:19092")
+
+
+if os.getenv("TEST_SESSION_DB"):
+    env["DATABASE_URL"] = os.environ["TEST_SESSION_DB"]
 
 
 def wait_ready(url):

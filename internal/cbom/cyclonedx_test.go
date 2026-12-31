@@ -2,13 +2,13 @@ package cbom
 
 import (
 	"encoding/json"
-	"github.com/santhosh-tekuri/jsonschema/v6"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/santhosh-tekuri/jsonschema/v6"
 	"github.com/sarkarbikram90/keypath-discovery/internal/domain"
 )
 
@@ -66,7 +66,7 @@ func TestGenerateCycloneDX16CBOM(t *testing.T) {
 				KeyExchangeIsPQC:    true,
 				KeyExchangeIsHybrid: true,
 				NegotiatedALPN:      "h3",
-				ServerSigScheme:     "RSA-PSS (SHA-256/384)",
+				ServerSigScheme:     "RSA-PSS (hash unknown)",
 				Trusted:             true,
 				LeafCertSHA256:      leafSHA,
 				ChainSHA256Order:    []string{leafSHA},
@@ -77,6 +77,7 @@ func TestGenerateCycloneDX16CBOM(t *testing.T) {
 	other := run.Certificates[0]
 	other.CertSHA256 = strings.Repeat("f", 64)
 	run.Certificates = append(run.Certificates, other)
+	run.Probes[0].ProbedAt = now
 	run.Probes[0].ServerSigSource = "protocol_derived_rfc8446"
 	probe := run.Probes[0]
 	probe.ID = uuid.New()

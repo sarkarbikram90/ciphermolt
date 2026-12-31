@@ -5,3 +5,9 @@ CREATE TABLE IF NOT EXISTS service_versions (
  document JSONB NOT NULL,
  PRIMARY KEY(service_id, revision)
 );
+
+ALTER TABLE transport_probes
+ ADD COLUMN IF NOT EXISTS probe_region TEXT NOT NULL DEFAULT '',
+ ADD COLUMN IF NOT EXISTS probe_route TEXT NOT NULL DEFAULT '',
+ ADD COLUMN IF NOT EXISTS client_version TEXT NOT NULL DEFAULT '',
+ ADD COLUMN IF NOT EXISTS require_mtls BOOLEAN NOT NULL DEFAULT false;

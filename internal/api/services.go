@@ -36,7 +36,7 @@ func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
 	}
 	ids := map[string]bool{}
 	for i, p := range spec.Paths {
-		if missing(p.ID, p.Profile) || ids[p.ID] || !slices.Contains([]domain.Transport{domain.TransportTCPTLS, domain.TransportQUICHTTP3, domain.TransportSTARTTLSLDAP, domain.TransportSTARTTLSMySQL, domain.TransportSTARTTLSPostgres, domain.TransportSTARTTLSSMTP}, p.Transport) || strings.HasPrefix(p.Profile, "sample_") {
+		if p.Port < 0 || p.Port > 65535 || missing(p.ID, p.Profile) || ids[p.ID] || !slices.Contains([]domain.Transport{domain.TransportTCPTLS, domain.TransportQUICHTTP3, domain.TransportSTARTTLSLDAP, domain.TransportSTARTTLSMySQL, domain.TransportSTARTTLSPostgres, domain.TransportSTARTTLSSMTP}, p.Transport) || strings.HasPrefix(p.Profile, "sample_") {
 			writeError(w, 400, "Invalid or duplicate path ID, client profile or transport")
 			return
 		}
@@ -51,7 +51,8 @@ func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
 			spec.Paths[i] = p
 		}
 		for _, other := range spec.Paths[:i] {
-			if p.TargetID == other.TargetID && p.Profile == other.Profile && p.Transport == other.Transport && (p.RemoteIP == "" || other.RemoteIP == "" || p.RemoteIP == other.RemoteIP) {
+			overlap := func(a, b string) bool { return a == "" || b == "" || a == b }
+			if p.TargetID == other.TargetID && p.Profile == other.Profile && p.Transport == other.Transport && overlap(p.RemoteIP, other.RemoteIP) && overlap(p.ClientVersion, other.ClientVersion) && overlap(p.Route, other.Route) && overlap(p.Region, other.Region) && (p.Port == 0 || other.Port == 0 || p.Port == other.Port) {
 				writeError(w, 400, "Paths overlap. Route labels alone cannot establish distinct observations")
 				return
 			}
@@ -129,11 +130,12 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		item := posture{Service: v, Coverage: c, Decision: "observed", Policy: domain.RehearsalPolicy, Reasons: blockers(c)}
+		hasBlockers := len(item.Reasons) > 0
 		if c.Classical > 0 {
 			item.Decision = "migrate"
 			item.Reasons = append(item.Reasons, "Classical key establishment observed")
 		}
-		if c.Unknown > 0 || c.Mixed > 0 || len(blockers(c)) > 0 {
+		if c.Unknown > 0 || c.Mixed > 0 || hasBlockers {
 			item.Decision = "investigate"
 		}
 		if c.Untrusted > 0 {
@@ -173,6 +175,15 @@ func (s *Server) handleChange(w http.ResponseWriter, r *http.Request) {
 		if decodeJSON(r, &p) != nil || missing(p.Ticket, p.Owner, p.Config, p.Rollback) || p.Config == p.Rollback || !slices.Contains([]string{"hybrid_kex", "certificate_renewal"}, p.Kind) || p.MinSamples < 1 || p.RecoverySeconds < 1 || p.WindowStart.IsZero() || !p.WindowEnd.After(now) || !p.WindowEnd.After(p.WindowStart) || p.WindowEnd.Sub(p.WindowStart) > 24*time.Hour {
 			writeError(w, 400, "Supply a valid staging plan, distinct config and recovery references and a window up to 24 hours")
 			return
+		}
+		if p.Kind == "hybrid_kex" {
+			if p.ExpectedGroup == "" {
+				p.ExpectedGroup = "X25519MLKEM768"
+			}
+			if missing(p.ExpectedGroup) {
+				writeError(w, 400, "Provide a negotiated group")
+				return
+			}
 		}
 		v.Changes = append(v.Changes, domain.Change{ID: uuid.New(), Plan: p, RequestedBy: actor, PolicyVersion: domain.RehearsalPolicy, Status: "planned", Stages: []domain.Stage{}})
 	} else {
@@ -240,7 +251,13 @@ func recordStage(ch *domain.Change, phase string, a domain.Attestation, c domain
 		if !ok || m.Samples < 1 || m.Failures == nil || *m.Failures < 0 || *m.Failures > m.Samples || m.P95MS < 0 {
 			return fmt.Errorf("Missing or invalid metrics for %s", path.ID)
 		}
-		if !path.ObservedAt.After(since) || path.RunID == uuid.Nil || !path.ExpiresAt.After(now) {
+		fresh := path.ObservedAt.After(since) && path.ExpiresAt.After(now)
+		// A new run with no observations is valid evidence of a failure.
+		// It must allow the operator to record a blocked canary and proceed to recovery.
+		if path.Result == "unknown" && path.ObservedAt.IsZero() {
+			fresh = path.RunStartedAt.After(since) && !path.RunStartedAt.After(now)
+		}
+		if !fresh || path.RunID == uuid.Nil {
 			return fmt.Errorf("Collect a new scan of %s after the previous stage", path.ID)
 		}
 		block := func(reason string) { stage.Blockers = append(stage.Blockers, path.ID+" • "+reason) }
@@ -258,11 +275,14 @@ func recordStage(ch *domain.Change, phase string, a domain.Attestation, c domain
 		}
 		sameCert := slices.Equal(prior.Fingerprints, path.Fingerprints)
 		sameGroups := slices.Equal(prior.Groups, path.Groups)
+		if prior.Policy != path.Policy {
+			block("Trust policy changed during the exercise")
+		}
 		if phase == "rollback" && (!sameCert || !sameGroups) {
 			block("Baseline identity or group was not restored")
 		}
 		if phase == "canary" {
-			if ch.Kind == "hybrid_kex" && (!sameCert || path.Result != "hybrid" || sameGroups) {
+			if ch.Kind == "hybrid_kex" && (!sameCert || path.Result != "hybrid" || sameGroups || len(path.Groups) != 1 || path.Groups[0] != ch.ExpectedGroup) {
 				block("Expected a new hybrid group with unchanged identity")
 			}
 			if ch.Kind == "certificate_renewal" && (!sameGroups || len(prior.Fingerprints) != 1 || len(path.Fingerprints) != 1 || sameCert) {

@@ -112,6 +112,7 @@ func main() {
 	}
 
 	engine := scanner.NewEngine(scanner.EngineOptions{
+		ProbeRegion: os.Getenv("KEYPATH_PROBE_REGION"), ProbeRoute: os.Getenv("KEYPATH_PROBE_ROUTE"),
 		ProbeTimeout:       cfg.ProbeTimeout,
 		MaxIPsPerTarget:    cfg.MaxIPsPerTarget,
 		NetworkPolicy:      netPolicy,

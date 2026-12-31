@@ -347,11 +347,14 @@ func GenerateFromScanRuns(scopeName string, runs []*domain.ScanRun) Document {
 					{Name: "keypath:hello_retry_request", Value: fmt.Sprintf("%t", p.HelloRetryRequest)},
 					{Name: "keypath:server_sig_scheme", Value: p.ServerSigScheme},
 					{Name: "keypath:trust_error", Value: p.VerifyError},
-					{Name: "keypath:signature_method", Value: signatureMethod(p.ServerSigSource)},
+					{Name: "keypath:signature_method", Value: domain.SignatureMethod(p.ServerSigSource)},
 					{Name: "keypath:signature_source", Value: firstNonEmpty(p.ServerSigSource, "unknown")},
 					{Name: "keypath:observed_at", Value: p.ProbedAt.UTC().Format(time.RFC3339Nano)},
 					{Name: "keypath:expires_at", Value: p.ProbedAt.Add(domain.EvidenceTTL).UTC().Format(time.RFC3339Nano)},
 					{Name: "keypath:probe_id", Value: p.ID.String()},
+					{Name: "keypath:client_version", Value: p.ClientVersion},
+					{Name: "keypath:region", Value: p.Region},
+					{Name: "keypath:route", Value: p.Route},
 					{Name: "keypath:client_profile", Value: p.ProbeProfile},
 					{Name: "keypath:remote_ip", Value: p.RemoteIP},
 					{Name: "keypath:leaf_sha256", Value: p.LeafCertSHA256},
@@ -597,15 +600,4 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
-}
-
-func signatureMethod(source string) string {
-	switch {
-	case strings.HasPrefix(source, "protocol_derived"):
-		return "inferred"
-	case strings.HasPrefix(source, "observed"):
-		return "observed"
-	default:
-		return "unknown"
-	}
 }

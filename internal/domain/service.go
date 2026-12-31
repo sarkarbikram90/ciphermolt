@@ -26,6 +26,7 @@ type Service struct {
 	Changes    []Change  `json:"changes"`
 }
 type Plan struct {
+	ExpectedGroup   string    `json:"expected_group,omitempty"`
 	Ticket          string    `json:"ticket"`
 	Owner           string    `json:"owner"`
 	Kind            string    `json:"kind"`
