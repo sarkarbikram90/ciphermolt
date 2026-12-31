@@ -1,0 +1,227 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: keypath-discovery
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: keypath-config
+  namespace: keypath-discovery
+data:
+  KEYPATH_ENV: "production"
+  KEYPATH_STORAGE_MODE: "postgres"
+  KEYPATH_PROBE_TIMEOUT: "10s"
+  KEYPATH_WORKER_CONCURRENCY: "12"
+  KEYPATH_SCHEDULER_INTERVAL: "30s"
+  KEYPATH_MAX_IPS_PER_TARGET: "4"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keypath-api
+  namespace: keypath-discovery
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: keypath-api
+  template:
+    metadata:
+      labels:
+        app: keypath-api
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api
+          image: ghcr.io/sarkarbikram90/keypath-discovery-api:latest
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: keypath-config
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: keypath-db-secret
+                  key: database_url
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 150m
+              memory: 128Mi
+            limits:
+              cpu: 1000m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: keypath-discovery
+spec:
+  selector:
+    app: keypath-api
+  ports:
+    - port: 8080
+      targetPort: 8080
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: keypath-api-hpa
+  namespace: keypath-discovery
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: keypath-api
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keypath-worker
+  namespace: keypath-discovery
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: keypath-worker
+  template:
+    metadata:
+      labels:
+        app: keypath-worker
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker
+          image: ghcr.io/sarkarbikram90/keypath-discovery-worker:latest
+          ports:
+            - containerPort: 9090
+          envFrom:
+            - configMapRef:
+                name: keypath-config
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: keypath-db-secret
+                  key: database_url
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9090
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: 2000m
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: keypath-worker-hpa
+  namespace: keypath-discovery
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: keypath-worker
+  minReplicas: 3
+  maxReplicas: 25
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 65
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keypath-web
+  namespace: keypath-discovery
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: keypath-web
+  template:
+    metadata:
+      labels:
+        app: keypath-web
+    spec:
+      containers:
+        - name: web
+          image: ghcr.io/sarkarbikram90/keypath-discovery-web:latest
+          ports:
+            - containerPort: 80
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 300m
+              memory: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: keypath-discovery
+spec:
+  selector:
+    app: keypath-web
+  ports:
+    - port: 80
+      targetPort: 80

@@ -1,0 +1,734 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/sarkarbikram90/keypath-discovery/internal/domain"
+)
+
+// MemoryStore is a thread-safe in-memory implementation of Repository for unit/HTTP tests
+// and zero-dependency local previews. Production deployments use PostgresStore.
+type MemoryStore struct {
+	mu          sync.RWMutex
+	targets     map[uuid.UUID]domain.Target
+	certs       map[string]domain.CertificateRecord
+	scans       map[uuid.UUID]*domain.ScanRun
+	drift       map[uuid.UUID]domain.DriftEvent
+	ctEntries   map[uuid.UUID]map[int64]domain.CTLogEntry
+	jobs        map[uuid.UUID]domain.ScanJob
+	subscribers map[chan string]struct{}
+}
+
+// NewMemoryStore initializes an empty MemoryStore.
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{
+		targets:     make(map[uuid.UUID]domain.Target),
+		certs:       make(map[string]domain.CertificateRecord),
+		scans:       make(map[uuid.UUID]*domain.ScanRun),
+		drift:       make(map[uuid.UUID]domain.DriftEvent),
+		ctEntries:   make(map[uuid.UUID]map[int64]domain.CTLogEntry),
+		jobs:        make(map[uuid.UUID]domain.ScanJob),
+		subscribers: make(map[chan string]struct{}),
+	}
+}
+
+func (m *MemoryStore) Migrate(context.Context) error { return nil }
+func (m *MemoryStore) Ping(context.Context) error    { return nil }
+func (m *MemoryStore) Close()                        {}
+
+func (m *MemoryStore) broadcast(payload map[string]any) {
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	msg := string(b)
+	for ch := range m.subscribers {
+		select {
+		case ch <- msg:
+		default:
+		}
+	}
+}
+
+func (m *MemoryStore) CreateTarget(_ context.Context, t domain.Target) (domain.Target, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	t.Hostname = strings.ToLower(strings.TrimSpace(t.Hostname))
+	t.SNI = strings.ToLower(strings.TrimSpace(t.SNI))
+	if t.Port <= 0 {
+		t.Port = 443
+	}
+	for _, existing := range m.targets {
+		if existing.Hostname == t.Hostname && existing.Port == t.Port && existing.SNI == t.SNI {
+			return domain.Target{}, fmt.Errorf("target %s:%d already exists", t.Hostname, t.Port)
+		}
+	}
+	if t.ID == uuid.Nil {
+		t.ID = uuid.New()
+	}
+	if t.ProbeDepth == "" {
+		t.ProbeDepth = domain.ProbeDepthStandard
+	}
+	if t.SampleCount <= 0 {
+		t.SampleCount = 1
+	}
+	if t.ScanIntervalSeconds < 60 {
+		t.ScanIntervalSeconds = 3600
+	}
+	if t.Tags == nil {
+		t.Tags = []string{}
+	}
+	if t.ExpectedIssuers == nil {
+		t.ExpectedIssuers = []string{}
+	}
+	now := time.Now().UTC()
+	t.CreatedAt = now
+	t.UpdatedAt = now
+	if t.NextScanAt.IsZero() {
+		t.NextScanAt = now
+	}
+	m.targets[t.ID] = t
+	return t, nil
+}
+
+func (m *MemoryStore) GetTarget(_ context.Context, id uuid.UUID) (domain.Target, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	t, ok := m.targets[id]
+	if !ok {
+		return domain.Target{}, ErrNotFound
+	}
+	t.LatestScan = m.latestSummaryLocked(t.ID)
+	return t, nil
+}
+
+func (m *MemoryStore) GetTargetByHostPort(_ context.Context, hostname string, port int, sni string) (domain.Target, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	h := strings.ToLower(strings.TrimSpace(hostname))
+	s := strings.ToLower(strings.TrimSpace(sni))
+	for _, t := range m.targets {
+		if t.Hostname == h && t.Port == port && t.SNI == s {
+			t.LatestScan = m.latestSummaryLocked(t.ID)
+			return t, nil
+		}
+	}
+	return domain.Target{}, ErrNotFound
+}
+
+func (m *MemoryStore) ListTargets(_ context.Context) ([]domain.Target, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]domain.Target, 0, len(m.targets))
+	for _, t := range m.targets {
+		t.LatestScan = m.latestSummaryLocked(t.ID)
+		out = append(out, t)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out, nil
+}
+
+func (m *MemoryStore) UpdateTarget(_ context.Context, t domain.Target) (domain.Target, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	existing, ok := m.targets[t.ID]
+	if !ok {
+		return domain.Target{}, ErrNotFound
+	}
+	existing.Tags = t.Tags
+	existing.ExpectedIssuers = t.ExpectedIssuers
+	existing.EnableTCP = t.EnableTCP
+	existing.EnableQUIC = t.EnableQUIC
+	existing.EnableCT = t.EnableCT
+	existing.ProbeDepth = t.ProbeDepth
+	existing.SampleCount = t.SampleCount
+	existing.ScanIntervalSeconds = t.ScanIntervalSeconds
+	existing.Enabled = t.Enabled
+	existing.UpdatedAt = time.Now().UTC()
+	m.targets[t.ID] = existing
+	return existing, nil
+}
+
+func (m *MemoryStore) DeleteTarget(_ context.Context, id uuid.UUID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.targets[id]; !ok {
+		return ErrNotFound
+	}
+	delete(m.targets, id)
+	for sid, sr := range m.scans {
+		if sr.TargetID == id {
+			delete(m.scans, sid)
+		}
+	}
+	for did, ev := range m.drift {
+		if ev.TargetID == id {
+			delete(m.drift, did)
+		}
+	}
+	delete(m.ctEntries, id)
+	return nil
+}
+
+func (m *MemoryStore) latestSummaryLocked(targetID uuid.UUID) *domain.ScanSummary {
+	var best *domain.ScanRun
+	for _, sr := range m.scans {
+		if sr.TargetID == targetID {
+			if best == nil || sr.StartedAt.After(best.StartedAt) {
+				best = sr
+			}
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	primaryKEX := best.PQCAssessment.Confidentiality.QUICNegotiatedGroup
+	if primaryKEX == "" {
+		primaryKEX = best.PQCAssessment.Confidentiality.TCPNegotiatedGroup
+	}
+	var leafNotAfter *time.Time
+	for _, p := range best.Probes {
+		if p.Reachable && p.LeafCertSHA256 != "" {
+			if c, ok := m.certs[p.LeafCertSHA256]; ok {
+				t := c.NotAfter
+				leafNotAfter = &t
+				break
+			}
+		}
+	}
+	return &domain.ScanSummary{
+		ScanRunID:           best.ID,
+		StartedAt:           best.StartedAt,
+		CompletedAt:         best.CompletedAt,
+		TCPReachable:        best.TCPReachable,
+		QUICReachable:       best.QUICReachable,
+		TransportDivergence: best.TransportDivergence,
+		MultiIssuerDetected: best.MultiIssuerDetected,
+		CTCompliant:         best.CTCompliant,
+		ConfPQCStatus:       best.PQCAssessment.Confidentiality.Status,
+		ConfPQCScore:        best.PQCAssessment.Confidentiality.Score,
+		AuthPQCStatus:       best.PQCAssessment.Authentication.Status,
+		AuthPQCScore:        best.PQCAssessment.Authentication.Score,
+		OverallPQCPosture:   best.PQCAssessment.OverallPosture,
+		ObservedIssuers:     best.ObservedIssuers,
+		PrimaryKEX:          primaryKEX,
+		LeafNotAfter:        leafNotAfter,
+	}
+}
+
+func (m *MemoryStore) SaveScanRun(_ context.Context, run *domain.ScanRun) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for _, c := range run.Certificates {
+		if existing, ok := m.certs[c.CertSHA256]; ok {
+			c.FirstSeenAt = existing.FirstSeenAt
+		}
+		m.certs[c.CertSHA256] = c
+	}
+
+	copied := *run
+	m.scans[run.ID] = &copied
+
+	for _, ev := range run.DriftEvents {
+		m.drift[ev.ID] = ev
+		m.broadcast(map[string]any{
+			"type":       "drift_detected",
+			"event_id":   ev.ID,
+			"target_id":  ev.TargetID,
+			"event_type": ev.EventType,
+			"severity":   ev.Severity,
+			"title":      ev.Title,
+			"timestamp":  ev.DetectedAt,
+		})
+	}
+
+	if t, ok := m.targets[run.TargetID]; ok {
+		now := time.Now().UTC()
+		t.LastScanAt = &now
+		t.NextScanAt = now.Add(time.Duration(t.ScanIntervalSeconds) * time.Second)
+		t.UpdatedAt = now
+		m.targets[run.TargetID] = t
+	}
+
+	m.broadcast(map[string]any{
+		"type":                "scan_completed",
+		"scan_run_id":         run.ID,
+		"target_id":           run.TargetID,
+		"status":              run.Status,
+		"overall_pqc_posture": run.PQCAssessment.OverallPosture,
+		"timestamp":           time.Now().UTC(),
+	})
+	return nil
+}
+
+func (m *MemoryStore) GetScanRun(_ context.Context, id uuid.UUID) (*domain.ScanRun, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	sr, ok := m.scans[id]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	copied := *sr
+	return &copied, nil
+}
+
+func (m *MemoryStore) GetLatestScanRun(_ context.Context, targetID uuid.UUID) (*domain.ScanRun, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var best *domain.ScanRun
+	for _, sr := range m.scans {
+		if sr.TargetID == targetID {
+			if best == nil || sr.StartedAt.After(best.StartedAt) {
+				best = sr
+			}
+		}
+	}
+	if best == nil {
+		return nil, ErrNotFound
+	}
+	copied := *best
+	return &copied, nil
+}
+
+func (m *MemoryStore) ListScanRuns(_ context.Context, targetID uuid.UUID, limit int) ([]domain.ScanRun, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if limit <= 0 {
+		limit = 25
+	}
+	var out []domain.ScanRun
+	for _, sr := range m.scans {
+		if sr.TargetID == targetID {
+			out = append(out, *sr)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].StartedAt.After(out[j].StartedAt) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	if out == nil {
+		out = []domain.ScanRun{}
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) ListAllLatestScanRuns(_ context.Context) ([]*domain.ScanRun, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	bestByTarget := make(map[uuid.UUID]*domain.ScanRun)
+	for _, sr := range m.scans {
+		if prev, ok := bestByTarget[sr.TargetID]; !ok || sr.StartedAt.After(prev.StartedAt) {
+			copied := *sr
+			bestByTarget[sr.TargetID] = &copied
+		}
+	}
+	out := make([]*domain.ScanRun, 0, len(bestByTarget))
+	for _, sr := range bestByTarget {
+		out = append(out, sr)
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) ListCertificates(_ context.Context, filter CertificateFilter) ([]domain.CertificateRecord, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	q := strings.ToLower(strings.TrimSpace(filter.Query))
+	iss := strings.ToLower(strings.TrimSpace(filter.Issuer))
+	now := time.Now().UTC()
+
+	var out []domain.CertificateRecord
+	for _, c := range m.certs {
+		if !filter.IncludeCA && c.IsCA {
+			continue
+		}
+		if filter.PQCOnly && !c.PubKeyPQC && !c.SigPQC {
+			continue
+		}
+		if filter.ExpiringDays > 0 && c.NotAfter.After(now.Add(time.Duration(filter.ExpiringDays)*24*time.Hour)) {
+			continue
+		}
+		if iss != "" && !strings.Contains(strings.ToLower(c.IssuerCN+" "+c.IssuerOrg), iss) {
+			continue
+		}
+		if q != "" {
+			haystack := strings.ToLower(c.SubjectCN + " " + c.IssuerCN + " " + c.CertSHA256 + " " + c.SPKISHA256 + " " + strings.Join(c.SANDNS, " "))
+			if !strings.Contains(haystack, q) {
+				continue
+			}
+		}
+		c.DaysRemaining = int(c.NotAfter.Sub(now).Hours() / 24)
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].NotAfter.Before(out[j].NotAfter) })
+	if filter.Limit > 0 && len(out) > filter.Limit {
+		out = out[:filter.Limit]
+	}
+	if out == nil {
+		out = []domain.CertificateRecord{}
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) GetCertificate(_ context.Context, certSHA256 string) (domain.CertificateRecord, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	c, ok := m.certs[strings.ToLower(certSHA256)]
+	if !ok {
+		return domain.CertificateRecord{}, ErrNotFound
+	}
+	c.DaysRemaining = int(time.Until(c.NotAfter).Hours() / 24)
+	return c, nil
+}
+
+func (m *MemoryStore) ListCertificatesBySPKI(_ context.Context, spkiSHA256 string) ([]domain.CertificateRecord, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	target := strings.ToLower(spkiSHA256)
+	var out []domain.CertificateRecord
+	for _, c := range m.certs {
+		if strings.ToLower(c.SPKISHA256) == target {
+			out = append(out, c)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].FirstSeenAt.After(out[j].FirstSeenAt) })
+	if out == nil {
+		out = []domain.CertificateRecord{}
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) SaveDriftEvents(_ context.Context, events []domain.DriftEvent) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, ev := range events {
+		if ev.ID == uuid.Nil {
+			ev.ID = uuid.New()
+		}
+		m.drift[ev.ID] = ev
+	}
+	return nil
+}
+
+func (m *MemoryStore) ListDriftEvents(_ context.Context, targetID *uuid.UUID, unackedOnly bool, limit int) ([]domain.DriftEvent, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if limit <= 0 {
+		limit = 100
+	}
+	var out []domain.DriftEvent
+	for _, ev := range m.drift {
+		if targetID != nil && ev.TargetID != *targetID {
+			continue
+		}
+		if unackedOnly && ev.Acknowledged {
+			continue
+		}
+		out = append(out, ev)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].DetectedAt.After(out[j].DetectedAt) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	if out == nil {
+		out = []domain.DriftEvent{}
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) AcknowledgeDriftEvent(_ context.Context, id uuid.UUID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ev, ok := m.drift[id]
+	if !ok {
+		return ErrNotFound
+	}
+	ev.Acknowledged = true
+	m.drift[id] = ev
+	return nil
+}
+
+func (m *MemoryStore) UpsertCTLogEntries(_ context.Context, targetID uuid.UUID, entries []domain.CTLogEntry) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.ctEntries[targetID]; !ok {
+		m.ctEntries[targetID] = make(map[int64]domain.CTLogEntry)
+	}
+	added := 0
+	for _, e := range entries {
+		if _, exists := m.ctEntries[targetID][e.CTEntryID]; !exists {
+			m.ctEntries[targetID][e.CTEntryID] = e
+			added++
+		}
+	}
+	if t, ok := m.targets[targetID]; ok {
+		now := time.Now().UTC()
+		t.LastCTSyncAt = &now
+		m.targets[targetID] = t
+	}
+	return added, nil
+}
+
+func (m *MemoryStore) ListCTLogEntries(_ context.Context, targetID uuid.UUID, unexpectedOnly bool, limit int) ([]domain.CTLogEntry, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if limit <= 0 {
+		limit = 100
+	}
+	var out []domain.CTLogEntry
+	for _, e := range m.ctEntries[targetID] {
+		if unexpectedOnly && !e.UnexpectedIssuer {
+			continue
+		}
+		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CTEntryID > out[j].CTEntryID })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	if out == nil {
+		out = []domain.CTLogEntry{}
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) EnqueueJob(_ context.Context, targetID uuid.UUID, jobType domain.JobType, priority int) (domain.ScanJob, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	job := domain.ScanJob{
+		ID:          uuid.New(),
+		TargetID:    targetID,
+		JobType:     jobType,
+		Status:      domain.JobStatusPending,
+		Priority:    priority,
+		MaxAttempts: 3,
+		RunAfter:    now,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	m.jobs[job.ID] = job
+	return job, nil
+}
+
+func (m *MemoryStore) EnqueueDueScans(_ context.Context) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	added := 0
+	for _, t := range m.targets {
+		if !t.Enabled || t.NextScanAt.After(now) {
+			continue
+		}
+		busy := false
+		for _, j := range m.jobs {
+			if j.TargetID == t.ID && j.JobType == domain.JobTypeEndpointScan && (j.Status == domain.JobStatusPending || j.Status == domain.JobStatusRunning) {
+				busy = true
+				break
+			}
+		}
+		if !busy {
+			job := domain.ScanJob{
+				ID:          uuid.New(),
+				TargetID:    t.ID,
+				JobType:     domain.JobTypeEndpointScan,
+				Status:      domain.JobStatusPending,
+				MaxAttempts: 3,
+				RunAfter:    now,
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			}
+			m.jobs[job.ID] = job
+			added++
+		}
+	}
+	return added, nil
+}
+
+func (m *MemoryStore) ClaimNextJob(_ context.Context, workerID string, leaseDuration time.Duration) (*domain.ScanJob, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	var candidate *domain.ScanJob
+	for _, j := range m.jobs {
+		if j.Status == domain.JobStatusRunning && j.LockedUntil != nil && j.LockedUntil.Before(now) {
+			j.Status = domain.JobStatusPending
+			j.LockedBy = ""
+			j.LockedUntil = nil
+			m.jobs[j.ID] = j
+		}
+		if j.Status == domain.JobStatusPending && !j.RunAfter.After(now) {
+			if candidate == nil || j.Priority > candidate.Priority || (j.Priority == candidate.Priority && j.CreatedAt.Before(candidate.CreatedAt)) {
+				cp := j
+				candidate = &cp
+			}
+		}
+	}
+	if candidate == nil {
+		return nil, nil
+	}
+	lease := now.Add(leaseDuration)
+	candidate.Status = domain.JobStatusRunning
+	candidate.LockedBy = workerID
+	candidate.LockedUntil = &lease
+	candidate.Attempts++
+	candidate.UpdatedAt = now
+	m.jobs[candidate.ID] = *candidate
+	return candidate, nil
+}
+
+func (m *MemoryStore) ExtendJobLease(_ context.Context, jobID uuid.UUID, workerID string, leaseDuration time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if j, ok := m.jobs[jobID]; ok && j.LockedBy == workerID && j.Status == domain.JobStatusRunning {
+		lease := time.Now().UTC().Add(leaseDuration)
+		j.LockedUntil = &lease
+		m.jobs[jobID] = j
+	}
+	return nil
+}
+
+func (m *MemoryStore) CompleteJob(_ context.Context, jobID uuid.UUID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if j, ok := m.jobs[jobID]; ok {
+		j.Status = domain.JobStatusCompleted
+		j.LockedUntil = nil
+		j.UpdatedAt = time.Now().UTC()
+		m.jobs[jobID] = j
+	}
+	return nil
+}
+
+func (m *MemoryStore) FailJob(_ context.Context, jobID uuid.UUID, errMsg string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if j, ok := m.jobs[jobID]; ok {
+		j.LastError = errMsg
+		j.LockedBy = ""
+		j.LockedUntil = nil
+		if j.Attempts >= j.MaxAttempts {
+			j.Status = domain.JobStatusFailed
+		} else {
+			j.Status = domain.JobStatusPending
+			j.RunAfter = time.Now().UTC().Add(time.Duration(j.Attempts*30) * time.Second)
+		}
+		j.UpdatedAt = time.Now().UTC()
+		m.jobs[jobID] = j
+	}
+	return nil
+}
+
+func (m *MemoryStore) GetDashboardOverview(ctx context.Context) (domain.DashboardOverview, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	ov := domain.DashboardOverview{
+		TotalTargets:             len(m.targets),
+		PostureBreakdown:         map[string]int{},
+		ConfidentialityBreakdown: map[string]int{},
+		AuthenticationBreakdown:  map[string]int{},
+		IssuerDistribution:       map[string]int{},
+		KeyAlgorithmDistribution: map[string]int{},
+		RecentDriftEvents:        []domain.DriftEvent{},
+	}
+
+	now := time.Now().UTC()
+	for _, c := range m.certs {
+		if c.IsCA {
+			continue
+		}
+		ov.TotalCertificates++
+		if c.NotAfter.Before(now.Add(30 * 24 * time.Hour)) {
+			ov.ExpiringWithin30Days++
+		}
+		iss := c.IssuerCN
+		if iss == "" {
+			iss = c.IssuerOrg
+		}
+		ov.IssuerDistribution[iss]++
+		alg := c.PubKeyAlg
+		if c.PubKeyBits > 0 {
+			alg = fmt.Sprintf("%s-%d", c.PubKeyAlg, c.PubKeyBits)
+		}
+		ov.KeyAlgorithmDistribution[alg]++
+	}
+
+	for _, sr := range m.scans {
+		if sr.StartedAt.After(now.Add(-24 * time.Hour)) {
+			ov.TotalScans24h++
+		}
+	}
+
+	var latestCount, confSum, authSum int
+	for tid := range m.targets {
+		sum := m.latestSummaryLocked(tid)
+		if sum == nil {
+			continue
+		}
+		latestCount++
+		confSum += sum.ConfPQCScore
+		authSum += sum.AuthPQCScore
+		if sum.QUICReachable {
+			ov.QUICEnabledTargets++
+		}
+		if sum.TransportDivergence {
+			ov.TransportDivergenceCount++
+		}
+		if sum.MultiIssuerDetected {
+			ov.MultiIssuerCount++
+		}
+		if !sum.CTCompliant {
+			ov.CTNonCompliantCount++
+		}
+		if sum.ConfPQCStatus == domain.ConfPQCHybridDeployed || sum.ConfPQCStatus == domain.ConfPQCQuantumReadyPure {
+			ov.HybridPQCCapableTargets++
+		}
+		ov.PostureBreakdown[string(sum.OverallPQCPosture)]++
+		ov.ConfidentialityBreakdown[string(sum.ConfPQCStatus)]++
+		ov.AuthenticationBreakdown[string(sum.AuthPQCStatus)]++
+	}
+	if latestCount > 0 {
+		ov.AvgConfidentialityPQCScore = float64(confSum) / float64(latestCount)
+		ov.AvgAuthenticationPQCScore = float64(authSum) / float64(latestCount)
+	}
+
+	for _, ev := range m.drift {
+		if !ev.Acknowledged {
+			ov.UnacknowledgedDriftEvents++
+		}
+		ov.RecentDriftEvents = append(ov.RecentDriftEvents, ev)
+	}
+	sort.Slice(ov.RecentDriftEvents, func(i, j int) bool {
+		return ov.RecentDriftEvents[i].DetectedAt.After(ov.RecentDriftEvents[j].DetectedAt)
+	})
+	if len(ov.RecentDriftEvents) > 15 {
+		ov.RecentDriftEvents = ov.RecentDriftEvents[:15]
+	}
+
+	return ov, nil
+}
+
+func (m *MemoryStore) SubscribeEvents(ctx context.Context) (<-chan string, error) {
+	ch := make(chan string, 32)
+	m.mu.Lock()
+	m.subscribers[ch] = struct{}{}
+	m.mu.Unlock()
+
+	go func() {
+		<-ctx.Done()
+		m.mu.Lock()
+		delete(m.subscribers, ch)
+		m.mu.Unlock()
+		close(ch)
+	}()
+	return ch, nil
+}

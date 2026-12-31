@@ -1,0 +1,1329 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/sarkarbikram90/keypath-discovery/internal/domain"
+	"github.com/sarkarbikram90/keypath-discovery/migrations"
+)
+
+// PostgresStore implements Repository backed by PostgreSQL 16+ via pgxpool.
+type PostgresStore struct {
+	pool   *pgxpool.Pool
+	dbURL  string
+	logger *slog.Logger
+}
+
+// NewPostgresStore creates a pooled PostgreSQL connection ready for multi-replica workloads.
+func NewPostgresStore(ctx context.Context, dbURL string, minConns, maxConns int32, logger *slog.Logger) (*PostgresStore, error) {
+	cfg, err := pgxpool.ParseConfig(dbURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse DATABASE_URL: %w", err)
+	}
+	if maxConns > 0 {
+		cfg.MaxConns = maxConns
+	}
+	if minConns > 0 {
+		cfg.MinConns = minConns
+	}
+	cfg.MaxConnLifetime = 30 * time.Minute
+	cfg.MaxConnIdleTime = 5 * time.Minute
+	cfg.HealthCheckPeriod = 30 * time.Second
+
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("connect postgres pool: %w", err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("ping postgres: %w", err)
+	}
+
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &PostgresStore{
+		pool:   pool,
+		dbURL:  dbURL,
+		logger: logger,
+	}, nil
+}
+
+func (s *PostgresStore) Migrate(ctx context.Context) error {
+	_, err := s.pool.Exec(ctx, migrations.InitSQL)
+	if err != nil {
+		return fmt.Errorf("apply postgres schema: %w", err)
+	}
+	return nil
+}
+
+func (s *PostgresStore) Ping(ctx context.Context) error {
+	return s.pool.Ping(ctx)
+}
+
+func (s *PostgresStore) Close() {
+	s.pool.Close()
+}
+
+// ---------------------------------------------------------------------------
+// Targets
+// ---------------------------------------------------------------------------
+
+func (s *PostgresStore) CreateTarget(ctx context.Context, t domain.Target) (domain.Target, error) {
+	if t.ID == uuid.Nil {
+		t.ID = uuid.New()
+	}
+	if t.Port <= 0 {
+		t.Port = 443
+	}
+	if t.ProbeDepth == "" {
+		t.ProbeDepth = domain.ProbeDepthStandard
+	}
+	if t.SampleCount <= 0 {
+		t.SampleCount = 1
+	}
+	if t.ScanIntervalSeconds < 60 {
+		t.ScanIntervalSeconds = 3600
+	}
+	if t.Tags == nil {
+		t.Tags = []string{}
+	}
+	if t.ExpectedIssuers == nil {
+		t.ExpectedIssuers = []string{}
+	}
+	now := time.Now().UTC()
+	if t.NextScanAt.IsZero() {
+		t.NextScanAt = now
+	}
+
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO targets (
+			id, hostname, port, sni, tags, expected_issuers,
+			enable_tcp, enable_quic, enable_ct, probe_depth, sample_count,
+			scan_interval_seconds, next_scan_at, enabled, created_at, updated_at
+		) VALUES (
+			$1, $2, $3, $4, $5, $6,
+			$7, $8, $9, $10, $11,
+			$12, $13, $14, $15, $15
+		)
+		RETURNING id, hostname, port, sni, tags, expected_issuers,
+			enable_tcp, enable_quic, enable_ct, probe_depth, sample_count,
+			scan_interval_seconds, next_scan_at, last_scan_at, last_ct_sync_at,
+			enabled, created_at, updated_at
+	`,
+		t.ID, strings.ToLower(strings.TrimSpace(t.Hostname)), t.Port, strings.ToLower(strings.TrimSpace(t.SNI)),
+		t.Tags, t.ExpectedIssuers,
+		t.EnableTCP, t.EnableQUIC, t.EnableCT, string(t.ProbeDepth), t.SampleCount,
+		t.ScanIntervalSeconds, t.NextScanAt, t.Enabled, now,
+	).Scan(
+		&t.ID, &t.Hostname, &t.Port, &t.SNI, &t.Tags, &t.ExpectedIssuers,
+		&t.EnableTCP, &t.EnableQUIC, &t.EnableCT, &t.ProbeDepth, &t.SampleCount,
+		&t.ScanIntervalSeconds, &t.NextScanAt, &t.LastScanAt, &t.LastCTSyncAt,
+		&t.Enabled, &t.CreatedAt, &t.UpdatedAt,
+	)
+	if err != nil {
+		return domain.Target{}, err
+	}
+	return t, nil
+}
+
+func (s *PostgresStore) GetTarget(ctx context.Context, id uuid.UUID) (domain.Target, error) {
+	var t domain.Target
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, hostname, port, sni, tags, expected_issuers,
+			enable_tcp, enable_quic, enable_ct, probe_depth, sample_count,
+			scan_interval_seconds, next_scan_at, last_scan_at, last_ct_sync_at,
+			enabled, created_at, updated_at
+		FROM targets WHERE id = $1
+	`, id).Scan(
+		&t.ID, &t.Hostname, &t.Port, &t.SNI, &t.Tags, &t.ExpectedIssuers,
+		&t.EnableTCP, &t.EnableQUIC, &t.EnableCT, &t.ProbeDepth, &t.SampleCount,
+		&t.ScanIntervalSeconds, &t.NextScanAt, &t.LastScanAt, &t.LastCTSyncAt,
+		&t.Enabled, &t.CreatedAt, &t.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.Target{}, ErrNotFound
+	}
+	if err != nil {
+		return domain.Target{}, err
+	}
+	if latest, err := s.getLatestSummary(ctx, t.ID); err == nil {
+		t.LatestScan = latest
+	}
+	return t, nil
+}
+
+func (s *PostgresStore) GetTargetByHostPort(ctx context.Context, hostname string, port int, sni string) (domain.Target, error) {
+	var t domain.Target
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, hostname, port, sni, tags, expected_issuers,
+			enable_tcp, enable_quic, enable_ct, probe_depth, sample_count,
+			scan_interval_seconds, next_scan_at, last_scan_at, last_ct_sync_at,
+			enabled, created_at, updated_at
+		FROM targets
+		WHERE hostname = $1 AND port = $2 AND sni = $3
+	`, strings.ToLower(strings.TrimSpace(hostname)), port, strings.ToLower(strings.TrimSpace(sni))).Scan(
+		&t.ID, &t.Hostname, &t.Port, &t.SNI, &t.Tags, &t.ExpectedIssuers,
+		&t.EnableTCP, &t.EnableQUIC, &t.EnableCT, &t.ProbeDepth, &t.SampleCount,
+		&t.ScanIntervalSeconds, &t.NextScanAt, &t.LastScanAt, &t.LastCTSyncAt,
+		&t.Enabled, &t.CreatedAt, &t.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.Target{}, ErrNotFound
+	}
+	return t, err
+}
+
+func (s *PostgresStore) ListTargets(ctx context.Context) ([]domain.Target, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, hostname, port, sni, tags, expected_issuers,
+			enable_tcp, enable_quic, enable_ct, probe_depth, sample_count,
+			scan_interval_seconds, next_scan_at, last_scan_at, last_ct_sync_at,
+			enabled, created_at, updated_at
+		FROM targets
+		ORDER BY created_at DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var targets []domain.Target
+	for rows.Next() {
+		var t domain.Target
+		if err := rows.Scan(
+			&t.ID, &t.Hostname, &t.Port, &t.SNI, &t.Tags, &t.ExpectedIssuers,
+			&t.EnableTCP, &t.EnableQUIC, &t.EnableCT, &t.ProbeDepth, &t.SampleCount,
+			&t.ScanIntervalSeconds, &t.NextScanAt, &t.LastScanAt, &t.LastCTSyncAt,
+			&t.Enabled, &t.CreatedAt, &t.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		targets = append(targets, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// Hydrate latest scan summary for each target.
+	for i := range targets {
+		if summary, err := s.getLatestSummary(ctx, targets[i].ID); err == nil {
+			targets[i].LatestScan = summary
+		}
+	}
+	if targets == nil {
+		targets = []domain.Target{}
+	}
+	return targets, nil
+}
+
+func (s *PostgresStore) UpdateTarget(ctx context.Context, t domain.Target) (domain.Target, error) {
+	if t.Tags == nil {
+		t.Tags = []string{}
+	}
+	if t.ExpectedIssuers == nil {
+		t.ExpectedIssuers = []string{}
+	}
+	err := s.pool.QueryRow(ctx, `
+		UPDATE targets SET
+			tags = $2,
+			expected_issuers = $3,
+			enable_tcp = $4,
+			enable_quic = $5,
+			enable_ct = $6,
+			probe_depth = $7,
+			sample_count = $8,
+			scan_interval_seconds = $9,
+			enabled = $10,
+			updated_at = NOW()
+		WHERE id = $1
+		RETURNING id, hostname, port, sni, tags, expected_issuers,
+			enable_tcp, enable_quic, enable_ct, probe_depth, sample_count,
+			scan_interval_seconds, next_scan_at, last_scan_at, last_ct_sync_at,
+			enabled, created_at, updated_at
+	`,
+		t.ID, t.Tags, t.ExpectedIssuers,
+		t.EnableTCP, t.EnableQUIC, t.EnableCT, string(t.ProbeDepth), t.SampleCount,
+		t.ScanIntervalSeconds, t.Enabled,
+	).Scan(
+		&t.ID, &t.Hostname, &t.Port, &t.SNI, &t.Tags, &t.ExpectedIssuers,
+		&t.EnableTCP, &t.EnableQUIC, &t.EnableCT, &t.ProbeDepth, &t.SampleCount,
+		&t.ScanIntervalSeconds, &t.NextScanAt, &t.LastScanAt, &t.LastCTSyncAt,
+		&t.Enabled, &t.CreatedAt, &t.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.Target{}, ErrNotFound
+	}
+	return t, err
+}
+
+func (s *PostgresStore) DeleteTarget(ctx context.Context, id uuid.UUID) error {
+	ct, err := s.pool.Exec(ctx, `DELETE FROM targets WHERE id = $1`, id)
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *PostgresStore) getLatestSummary(ctx context.Context, targetID uuid.UUID) (*domain.ScanSummary, error) {
+	var sum domain.ScanSummary
+	var pqcJSON []byte
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, started_at, completed_at, tcp_reachable, quic_reachable,
+			transport_divergence, multi_issuer_detected, ct_compliant,
+			conf_pqc_status, conf_pqc_score, auth_pqc_status, auth_pqc_score,
+			overall_pqc_posture, observed_issuers, pqc_assessment_json
+		FROM scan_runs
+		WHERE target_id = $1
+		ORDER BY started_at DESC
+		LIMIT 1
+	`, targetID).Scan(
+		&sum.ScanRunID, &sum.StartedAt, &sum.CompletedAt, &sum.TCPReachable, &sum.QUICReachable,
+		&sum.TransportDivergence, &sum.MultiIssuerDetected, &sum.CTCompliant,
+		&sum.ConfPQCStatus, &sum.ConfPQCScore, &sum.AuthPQCStatus, &sum.AuthPQCScore,
+		&sum.OverallPQCPosture, &sum.ObservedIssuers, &pqcJSON,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var pqc domain.DualPlanePQCAssessment
+	if json.Unmarshal(pqcJSON, &pqc) == nil {
+		if pqc.Confidentiality.QUICNegotiatedGroup != "" {
+			sum.PrimaryKEX = pqc.Confidentiality.QUICNegotiatedGroup
+		} else {
+			sum.PrimaryKEX = pqc.Confidentiality.TCPNegotiatedGroup
+		}
+	}
+	// Fetch leaf expiry if present.
+	var leafNotAfter *time.Time
+	_ = s.pool.QueryRow(ctx, `
+		SELECT c.not_after
+		FROM transport_probes tp
+		JOIN certificates c ON c.cert_sha256 = tp.leaf_cert_sha256
+		WHERE tp.scan_run_id = $1 AND tp.reachable = TRUE
+		ORDER BY tp.probed_at ASC
+		LIMIT 1
+	`, sum.ScanRunID).Scan(&leafNotAfter)
+	sum.LeafNotAfter = leafNotAfter
+	return &sum, nil
+}
+
+// ---------------------------------------------------------------------------
+// Scans, Content-Addressed Certificates, Probes, SCTs & Drift
+// ---------------------------------------------------------------------------
+
+func (s *PostgresStore) SaveScanRun(ctx context.Context, run *domain.ScanRun) error {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// 1. Upsert all content-addressed certificates first so FKs resolve cleanly.
+	for _, cert := range run.Certificates {
+		if err := upsertCertificateTx(ctx, tx, cert); err != nil {
+			return fmt.Errorf("upsert cert %s: %w", cert.CertSHA256, err)
+		}
+	}
+
+	// 2. Insert scan_run row (triggers PG NOTIFY keypath_events).
+	pqcJSON, err := json.Marshal(run.PQCAssessment)
+	if err != nil {
+		return fmt.Errorf("marshal pqc assessment: %w", err)
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO scan_runs (
+			id, target_id, trigger_source, status, started_at, completed_at, duration_ms,
+			resolved_ips, alt_svc_header, alt_svc_quic_port,
+			tcp_reachable, quic_reachable, transport_divergence, transport_divergence_reasons,
+			multi_issuer_detected, observed_issuers, ct_compliant,
+			conf_pqc_status, conf_pqc_score, auth_pqc_status, auth_pqc_score,
+			overall_pqc_posture, pqc_assessment_json, error_message
+		) VALUES (
+			$1, $2, $3, $4, $5, $6, $7,
+			$8, $9, $10,
+			$11, $12, $13, $14,
+			$15, $16, $17,
+			$18, $19, $20, $21,
+			$22, $23, $24
+		)
+	`,
+		run.ID, run.TargetID, run.TriggerSource, run.Status, run.StartedAt, run.CompletedAt, run.DurationMS,
+		nonNilStrSlice(run.ResolvedIPs), run.AltSvcHeader, run.AltSvcQUICPort,
+		run.TCPReachable, run.QUICReachable, run.TransportDivergence, nonNilStrSlice(run.TransportDivergenceReasons),
+		run.MultiIssuerDetected, nonNilStrSlice(run.ObservedIssuers), run.CTCompliant,
+		string(run.PQCAssessment.Confidentiality.Status), run.PQCAssessment.Confidentiality.Score,
+		string(run.PQCAssessment.Authentication.Status), run.PQCAssessment.Authentication.Score,
+		string(run.PQCAssessment.OverallPosture), pqcJSON, run.ErrorMessage,
+	)
+	if err != nil {
+		return fmt.Errorf("insert scan_run: %w", err)
+	}
+
+	// 3. Insert transport probes and normalized SCT records.
+	for _, p := range run.Probes {
+		chainJSON, _ := json.Marshal(p.ChainAnalysis)
+		groupsJSON, _ := json.Marshal(p.SupportedGroups)
+		sctsJSON, _ := json.Marshal(p.SCTs)
+
+		var leafRef *string
+		if p.LeafCertSHA256 != "" {
+			v := p.LeafCertSHA256
+			leafRef = &v
+		}
+
+		_, err = tx.Exec(ctx, `
+			INSERT INTO transport_probes (
+				id, scan_run_id, target_id, transport, probe_profile, remote_ip, port,
+				reachable, handshake_ms, tls_version, cipher_suite, cipher_aead_bits,
+				key_exchange_group, key_exchange_is_pqc, key_exchange_is_hybrid,
+				negotiated_alpn, hello_retry_request, ech_accepted,
+				server_sig_scheme, server_sig_is_pqc, server_sig_source,
+				ocsp_stapled, ocsp_status, trusted, verify_error,
+				leaf_cert_sha256, chain_sha256_order, chain_analysis_json,
+				supported_groups_json, scts_json, error_message, probed_at
+			) VALUES (
+				$1, $2, $3, $4, $5, $6, $7,
+				$8, $9, $10, $11, $12,
+				$13, $14, $15,
+				$16, $17, $18,
+				$19, $20, $21,
+				$22, $23, $24, $25,
+				$26, $27, $28,
+				$29, $30, $31, $32
+			)
+		`,
+			p.ID, run.ID, run.TargetID, string(p.Transport), p.ProbeProfile, p.RemoteIP, p.Port,
+			p.Reachable, p.HandshakeMS, p.TLSVersion, p.CipherSuite, p.CipherAEADBits,
+			p.KeyExchangeGroup, p.KeyExchangeIsPQC, p.KeyExchangeIsHybrid,
+			p.NegotiatedALPN, p.HelloRetryRequest, p.ECHAccepted,
+			p.ServerSigScheme, p.ServerSigIsPQC, p.ServerSigSource,
+			p.OCSPStapled, p.OCSPStatus, p.Trusted, p.VerifyError,
+			leafRef, nonNilStrSlice(p.ChainSHA256Order), chainJSON,
+			groupsJSON, sctsJSON, p.ErrorMessage, p.ProbedAt,
+		)
+		if err != nil {
+			return fmt.Errorf("insert transport_probe: %w", err)
+		}
+
+		for _, sct := range p.SCTs {
+			sctID := sct.ID
+			if sctID == uuid.Nil {
+				sctID = uuid.New()
+			}
+			_, err = tx.Exec(ctx, `
+				INSERT INTO scan_scts (
+					id, scan_run_id, probe_id, cert_sha256, source, version,
+					log_id_base64, log_name, log_operator, sct_timestamp, signature_alg, recognized_log
+				) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+			`,
+				sctID, run.ID, p.ID, sct.CertSHA256, sct.Source, sct.Version,
+				sct.LogIDBase64, sct.LogName, sct.LogOperator, sct.SCTTimestamp, sct.SignatureAlg, sct.RecognizedLog,
+			)
+			if err != nil {
+				return fmt.Errorf("insert scan_sct: %w", err)
+			}
+		}
+	}
+
+	// 4. Persist drift events detected during this run.
+	for _, ev := range run.DriftEvents {
+		if err := insertDriftEventTx(ctx, tx, ev); err != nil {
+			return fmt.Errorf("insert drift_event: %w", err)
+		}
+	}
+
+	// 5. Update target scan timestamps & schedule next run.
+	_, err = tx.Exec(ctx, `
+		UPDATE targets
+		SET last_scan_at = NOW(),
+		    next_scan_at = NOW() + make_interval(secs => scan_interval_seconds),
+		    updated_at = NOW()
+		WHERE id = $1
+	`, run.TargetID)
+	if err != nil {
+		return fmt.Errorf("update target scan timestamps: %w", err)
+	}
+
+	return tx.Commit(ctx)
+}
+
+func upsertCertificateTx(ctx context.Context, tx pgx.Tx, c domain.CertificateRecord) error {
+	_, err := tx.Exec(ctx, `
+		INSERT INTO certificates (
+			cert_sha256, spki_sha256, serial_number, version,
+			subject_cn, subject_org, subject_ou, subject_dn,
+			issuer_cn, issuer_org, issuer_ou, issuer_dn,
+			not_before, not_after, lifetime_days, validation_level,
+			pub_key_alg, pub_key_bits, pub_key_curve, pub_key_pqc,
+			sig_alg, sig_pqc, is_ca, max_path_len,
+			san_dns, san_ips, key_usage, ext_key_usage,
+			authority_key_id, subject_key_id, aia_issuers, ocsp_urls, crl_urls, policy_oids,
+			cab_lifetime_status, embedded_sct_count, raw_pem, first_seen_at, last_seen_at
+		) VALUES (
+			$1,$2,$3,$4,
+			$5,$6,$7,$8,
+			$9,$10,$11,$12,
+			$13,$14,$15,$16,
+			$17,$18,$19,$20,
+			$21,$22,$23,$24,
+			$25,$26,$27,$28,
+			$29,$30,$31,$32,$33,$34,
+			$35,$36,$37,$38,$39
+		)
+		ON CONFLICT (cert_sha256) DO UPDATE SET
+			last_seen_at = EXCLUDED.last_seen_at,
+			embedded_sct_count = GREATEST(certificates.embedded_sct_count, EXCLUDED.embedded_sct_count)
+	`,
+		c.CertSHA256, c.SPKISHA256, c.SerialNumber, c.Version,
+		c.SubjectCN, c.SubjectOrg, c.SubjectOU, c.SubjectDN,
+		c.IssuerCN, c.IssuerOrg, c.IssuerOU, c.IssuerDN,
+		c.NotBefore, c.NotAfter, c.LifetimeDays, c.ValidationLevel,
+		c.PubKeyAlg, c.PubKeyBits, c.PubKeyCurve, c.PubKeyPQC,
+		c.SigAlg, c.SigPQC, c.IsCA, c.MaxPathLen,
+		nonNilStrSlice(c.SANDNS), nonNilStrSlice(c.SANIPs), nonNilStrSlice(c.KeyUsage), nonNilStrSlice(c.ExtKeyUsage),
+		c.AuthorityKeyID, c.SubjectKeyID, nonNilStrSlice(c.AIAIssuers), nonNilStrSlice(c.OCSPURLs), nonNilStrSlice(c.CRLURLs), nonNilStrSlice(c.PolicyOIDs),
+		c.CABLifetimeStatus, c.EmbeddedSCTCount, c.RawPEM, c.FirstSeenAt, c.LastSeenAt,
+	)
+	return err
+}
+
+func insertDriftEventTx(ctx context.Context, tx pgx.Tx, ev domain.DriftEvent) error {
+	if ev.ID == uuid.Nil {
+		ev.ID = uuid.New()
+	}
+	detailsJSON, _ := json.Marshal(ev.Details)
+	_, err := tx.Exec(ctx, `
+		INSERT INTO drift_events (
+			id, target_id, scan_run_id, event_type, severity, title, description,
+			previous_cert_sha256, current_cert_sha256, previous_spki_sha256, current_spki_sha256,
+			details_json, acknowledged, detected_at
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+	`,
+		ev.ID, ev.TargetID, ev.ScanRunID, string(ev.EventType), string(ev.Severity), ev.Title, ev.Description,
+		ev.PreviousCertSHA256, ev.CurrentCertSHA256, ev.PreviousSPKISHA256, ev.CurrentSPKISHA256,
+		detailsJSON, ev.Acknowledged, ev.DetectedAt,
+	)
+	return err
+}
+
+func (s *PostgresStore) GetScanRun(ctx context.Context, id uuid.UUID) (*domain.ScanRun, error) {
+	var run domain.ScanRun
+	var pqcJSON []byte
+	err := s.pool.QueryRow(ctx, `
+		SELECT sr.id, sr.target_id, t.hostname, t.port, sr.trigger_source, sr.status,
+			sr.started_at, sr.completed_at, sr.duration_ms,
+			sr.resolved_ips, sr.alt_svc_header, sr.alt_svc_quic_port,
+			sr.tcp_reachable, sr.quic_reachable, sr.transport_divergence, sr.transport_divergence_reasons,
+			sr.multi_issuer_detected, sr.observed_issuers, sr.ct_compliant,
+			sr.pqc_assessment_json, sr.error_message
+		FROM scan_runs sr
+		JOIN targets t ON t.id = sr.target_id
+		WHERE sr.id = $1
+	`, id).Scan(
+		&run.ID, &run.TargetID, &run.Hostname, &run.Port, &run.TriggerSource, &run.Status,
+		&run.StartedAt, &run.CompletedAt, &run.DurationMS,
+		&run.ResolvedIPs, &run.AltSvcHeader, &run.AltSvcQUICPort,
+		&run.TCPReachable, &run.QUICReachable, &run.TransportDivergence, &run.TransportDivergenceReasons,
+		&run.MultiIssuerDetected, &run.ObservedIssuers, &run.CTCompliant,
+		&pqcJSON, &run.ErrorMessage,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal(pqcJSON, &run.PQCAssessment)
+
+	if err := s.hydrateScanRunChildren(ctx, &run); err != nil {
+		return nil, err
+	}
+	return &run, nil
+}
+
+func (s *PostgresStore) GetLatestScanRun(ctx context.Context, targetID uuid.UUID) (*domain.ScanRun, error) {
+	var id uuid.UUID
+	err := s.pool.QueryRow(ctx, `
+		SELECT id FROM scan_runs WHERE target_id = $1 ORDER BY started_at DESC LIMIT 1
+	`, targetID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.GetScanRun(ctx, id)
+}
+
+func (s *PostgresStore) ListScanRuns(ctx context.Context, targetID uuid.UUID, limit int) ([]domain.ScanRun, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 25
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT sr.id, sr.target_id, t.hostname, t.port, sr.trigger_source, sr.status,
+			sr.started_at, sr.completed_at, sr.duration_ms,
+			sr.resolved_ips, sr.alt_svc_header, sr.alt_svc_quic_port,
+			sr.tcp_reachable, sr.quic_reachable, sr.transport_divergence, sr.transport_divergence_reasons,
+			sr.multi_issuer_detected, sr.observed_issuers, sr.ct_compliant,
+			sr.pqc_assessment_json, sr.error_message
+		FROM scan_runs sr
+		JOIN targets t ON t.id = sr.target_id
+		WHERE sr.target_id = $1
+		ORDER BY sr.started_at DESC
+		LIMIT $2
+	`, targetID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var runs []domain.ScanRun
+	for rows.Next() {
+		var run domain.ScanRun
+		var pqcJSON []byte
+		if err := rows.Scan(
+			&run.ID, &run.TargetID, &run.Hostname, &run.Port, &run.TriggerSource, &run.Status,
+			&run.StartedAt, &run.CompletedAt, &run.DurationMS,
+			&run.ResolvedIPs, &run.AltSvcHeader, &run.AltSvcQUICPort,
+			&run.TCPReachable, &run.QUICReachable, &run.TransportDivergence, &run.TransportDivergenceReasons,
+			&run.MultiIssuerDetected, &run.ObservedIssuers, &run.CTCompliant,
+			&pqcJSON, &run.ErrorMessage,
+		); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal(pqcJSON, &run.PQCAssessment)
+		runs = append(runs, run)
+	}
+	if runs == nil {
+		runs = []domain.ScanRun{}
+	}
+	return runs, rows.Err()
+}
+
+func (s *PostgresStore) ListAllLatestScanRuns(ctx context.Context) ([]*domain.ScanRun, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT DISTINCT ON (target_id) id
+		FROM scan_runs
+		ORDER BY target_id, started_at DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make([]*domain.ScanRun, 0, len(ids))
+	for _, id := range ids {
+		run, err := s.GetScanRun(ctx, id)
+		if err == nil {
+			out = append(out, run)
+		}
+	}
+	return out, nil
+}
+
+func (s *PostgresStore) hydrateScanRunChildren(ctx context.Context, run *domain.ScanRun) error {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, scan_run_id, target_id, transport, probe_profile, remote_ip, port,
+			reachable, handshake_ms, tls_version, cipher_suite, cipher_aead_bits,
+			key_exchange_group, key_exchange_is_pqc, key_exchange_is_hybrid,
+			negotiated_alpn, hello_retry_request, ech_accepted,
+			server_sig_scheme, server_sig_is_pqc, server_sig_source,
+			ocsp_stapled, ocsp_status, trusted, verify_error,
+			COALESCE(leaf_cert_sha256, ''), chain_sha256_order, chain_analysis_json,
+			supported_groups_json, scts_json, error_message, probed_at
+		FROM transport_probes
+		WHERE scan_run_id = $1
+		ORDER BY probe_profile ASC, transport ASC, remote_ip ASC
+	`, run.ID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	certSHASet := make(map[string]struct{})
+	var probes []domain.TransportProbe
+	for rows.Next() {
+		var p domain.TransportProbe
+		var chainJSON, groupsJSON, sctsJSON []byte
+		if err := rows.Scan(
+			&p.ID, &p.ScanRunID, &p.TargetID, &p.Transport, &p.ProbeProfile, &p.RemoteIP, &p.Port,
+			&p.Reachable, &p.HandshakeMS, &p.TLSVersion, &p.CipherSuite, &p.CipherAEADBits,
+			&p.KeyExchangeGroup, &p.KeyExchangeIsPQC, &p.KeyExchangeIsHybrid,
+			&p.NegotiatedALPN, &p.HelloRetryRequest, &p.ECHAccepted,
+			&p.ServerSigScheme, &p.ServerSigIsPQC, &p.ServerSigSource,
+			&p.OCSPStapled, &p.OCSPStatus, &p.Trusted, &p.VerifyError,
+			&p.LeafCertSHA256, &p.ChainSHA256Order, &chainJSON,
+			&groupsJSON, &sctsJSON, &p.ErrorMessage, &p.ProbedAt,
+		); err != nil {
+			return err
+		}
+		_ = json.Unmarshal(chainJSON, &p.ChainAnalysis)
+		_ = json.Unmarshal(groupsJSON, &p.SupportedGroups)
+		_ = json.Unmarshal(sctsJSON, &p.SCTs)
+		if p.LeafCertSHA256 != "" {
+			certSHASet[p.LeafCertSHA256] = struct{}{}
+		}
+		for _, sha := range p.ChainSHA256Order {
+			certSHASet[sha] = struct{}{}
+		}
+		probes = append(probes, p)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	run.Probes = probes
+
+	// Load associated certificates.
+	if len(certSHASet) > 0 {
+		shas := make([]string, 0, len(certSHASet))
+		for k := range certSHASet {
+			shas = append(shas, k)
+		}
+		cRows, err := s.pool.Query(ctx, certSelectSQL+` WHERE cert_sha256 = ANY($1) ORDER BY is_ca ASC, cert_sha256 ASC`, shas)
+		if err != nil {
+			return err
+		}
+		defer cRows.Close()
+		for cRows.Next() {
+			c, err := scanCertRow(cRows)
+			if err != nil {
+				return err
+			}
+			run.Certificates = append(run.Certificates, c)
+		}
+	}
+
+	// Load drift events for this scan run.
+	dRows, err := s.pool.Query(ctx, `
+		SELECT d.id, d.target_id, t.hostname, d.scan_run_id, d.event_type, d.severity,
+			d.title, d.description, d.previous_cert_sha256, d.current_cert_sha256,
+			d.previous_spki_sha256, d.current_spki_sha256, d.details_json, d.acknowledged, d.detected_at
+		FROM drift_events d
+		JOIN targets t ON t.id = d.target_id
+		WHERE d.scan_run_id = $1
+		ORDER BY d.detected_at DESC
+	`, run.ID)
+	if err != nil {
+		return err
+	}
+	defer dRows.Close()
+	for dRows.Next() {
+		ev, err := scanDriftRow(dRows)
+		if err != nil {
+			return err
+		}
+		run.DriftEvents = append(run.DriftEvents, ev)
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Certificate Inventory
+// ---------------------------------------------------------------------------
+
+const certSelectSQL = `
+	SELECT cert_sha256, spki_sha256, serial_number, version,
+		subject_cn, subject_org, subject_ou, subject_dn,
+		issuer_cn, issuer_org, issuer_ou, issuer_dn,
+		not_before, not_after, lifetime_days, validation_level,
+		pub_key_alg, pub_key_bits, pub_key_curve, pub_key_pqc,
+		sig_alg, sig_pqc, is_ca, max_path_len,
+		san_dns, san_ips, key_usage, ext_key_usage,
+		authority_key_id, subject_key_id, aia_issuers, ocsp_urls, crl_urls, policy_oids,
+		cab_lifetime_status, embedded_sct_count, raw_pem, first_seen_at, last_seen_at
+	FROM certificates
+`
+
+func scanCertRow(row pgx.Row) (domain.CertificateRecord, error) {
+	var c domain.CertificateRecord
+	err := row.Scan(
+		&c.CertSHA256, &c.SPKISHA256, &c.SerialNumber, &c.Version,
+		&c.SubjectCN, &c.SubjectOrg, &c.SubjectOU, &c.SubjectDN,
+		&c.IssuerCN, &c.IssuerOrg, &c.IssuerOU, &c.IssuerDN,
+		&c.NotBefore, &c.NotAfter, &c.LifetimeDays, &c.ValidationLevel,
+		&c.PubKeyAlg, &c.PubKeyBits, &c.PubKeyCurve, &c.PubKeyPQC,
+		&c.SigAlg, &c.SigPQC, &c.IsCA, &c.MaxPathLen,
+		&c.SANDNS, &c.SANIPs, &c.KeyUsage, &c.ExtKeyUsage,
+		&c.AuthorityKeyID, &c.SubjectKeyID, &c.AIAIssuers, &c.OCSPURLs, &c.CRLURLs, &c.PolicyOIDs,
+		&c.CABLifetimeStatus, &c.EmbeddedSCTCount, &c.RawPEM, &c.FirstSeenAt, &c.LastSeenAt,
+	)
+	if err == nil {
+		c.DaysRemaining = int(time.Until(c.NotAfter).Hours() / 24)
+	}
+	return c, err
+}
+
+func (s *PostgresStore) ListCertificates(ctx context.Context, filter CertificateFilter) ([]domain.CertificateRecord, error) {
+	var where []string
+	var args []any
+	idx := 1
+
+	if !filter.IncludeCA {
+		where = append(where, "is_ca = FALSE")
+	}
+	if filter.Query != "" {
+		where = append(where, fmt.Sprintf("(subject_cn ILIKE $%d OR issuer_cn ILIKE $%d OR cert_sha256 ILIKE $%d OR spki_sha256 ILIKE $%d OR EXISTS (SELECT 1 FROM unnest(san_dns) s WHERE s ILIKE $%d))", idx, idx, idx, idx, idx))
+		args = append(args, "%"+filter.Query+"%")
+		idx++
+	}
+	if filter.Issuer != "" {
+		where = append(where, fmt.Sprintf("(issuer_cn ILIKE $%d OR issuer_org ILIKE $%d)", idx, idx))
+		args = append(args, "%"+filter.Issuer+"%")
+		idx++
+	}
+	if filter.ExpiringDays > 0 {
+		where = append(where, fmt.Sprintf("not_after <= NOW() + make_interval(days => $%d)", idx))
+		args = append(args, filter.ExpiringDays)
+		idx++
+	}
+	if filter.PQCOnly {
+		where = append(where, "(pub_key_pqc = TRUE OR sig_pqc = TRUE)")
+	}
+
+	limit := filter.Limit
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+
+	query := certSelectSQL
+	if len(where) > 0 {
+		query += " WHERE " + strings.Join(where, " AND ")
+	}
+	query += fmt.Sprintf(" ORDER BY not_after ASC LIMIT $%d", idx)
+	args = append(args, limit)
+
+	rows, err := s.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var certs []domain.CertificateRecord
+	for rows.Next() {
+		c, err := scanCertRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		certs = append(certs, c)
+	}
+	if certs == nil {
+		certs = []domain.CertificateRecord{}
+	}
+	return certs, rows.Err()
+}
+
+func (s *PostgresStore) GetCertificate(ctx context.Context, certSHA256 string) (domain.CertificateRecord, error) {
+	c, err := scanCertRow(s.pool.QueryRow(ctx, certSelectSQL+` WHERE cert_sha256 = $1`, strings.ToLower(certSHA256)))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.CertificateRecord{}, ErrNotFound
+	}
+	return c, err
+}
+
+func (s *PostgresStore) ListCertificatesBySPKI(ctx context.Context, spkiSHA256 string) ([]domain.CertificateRecord, error) {
+	rows, err := s.pool.Query(ctx, certSelectSQL+` WHERE spki_sha256 = $1 ORDER BY first_seen_at DESC`, strings.ToLower(spkiSHA256))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var certs []domain.CertificateRecord
+	for rows.Next() {
+		c, err := scanCertRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		certs = append(certs, c)
+	}
+	if certs == nil {
+		certs = []domain.CertificateRecord{}
+	}
+	return certs, rows.Err()
+}
+
+// ---------------------------------------------------------------------------
+// Drift Events
+// ---------------------------------------------------------------------------
+
+func scanDriftRow(row pgx.Row) (domain.DriftEvent, error) {
+	var ev domain.DriftEvent
+	var detailsJSON []byte
+	err := row.Scan(
+		&ev.ID, &ev.TargetID, &ev.Hostname, &ev.ScanRunID, &ev.EventType, &ev.Severity,
+		&ev.Title, &ev.Description, &ev.PreviousCertSHA256, &ev.CurrentCertSHA256,
+		&ev.PreviousSPKISHA256, &ev.CurrentSPKISHA256, &detailsJSON, &ev.Acknowledged, &ev.DetectedAt,
+	)
+	if err == nil && len(detailsJSON) > 0 {
+		_ = json.Unmarshal(detailsJSON, &ev.Details)
+	}
+	return ev, err
+}
+
+func (s *PostgresStore) SaveDriftEvents(ctx context.Context, events []domain.DriftEvent) error {
+	if len(events) == 0 {
+		return nil
+	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	for _, ev := range events {
+		if err := insertDriftEventTx(ctx, tx, ev); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *PostgresStore) ListDriftEvents(ctx context.Context, targetID *uuid.UUID, unackedOnly bool, limit int) ([]domain.DriftEvent, error) {
+	if limit <= 0 || limit > 250 {
+		limit = 100
+	}
+	var where []string
+	var args []any
+	idx := 1
+
+	if targetID != nil {
+		where = append(where, fmt.Sprintf("d.target_id = $%d", idx))
+		args = append(args, *targetID)
+		idx++
+	}
+	if unackedOnly {
+		where = append(where, "d.acknowledged = FALSE")
+	}
+
+	q := `
+		SELECT d.id, d.target_id, t.hostname, d.scan_run_id, d.event_type, d.severity,
+			d.title, d.description, d.previous_cert_sha256, d.current_cert_sha256,
+			d.previous_spki_sha256, d.current_spki_sha256, d.details_json, d.acknowledged, d.detected_at
+		FROM drift_events d
+		JOIN targets t ON t.id = d.target_id
+	`
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	q += fmt.Sprintf(" ORDER BY d.detected_at DESC LIMIT $%d", idx)
+	args = append(args, limit)
+
+	rows, err := s.pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []domain.DriftEvent
+	for rows.Next() {
+		ev, err := scanDriftRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	if out == nil {
+		out = []domain.DriftEvent{}
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) AcknowledgeDriftEvent(ctx context.Context, id uuid.UUID) error {
+	ct, err := s.pool.Exec(ctx, `UPDATE drift_events SET acknowledged = TRUE WHERE id = $1`, id)
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Certificate Transparency Log Monitor
+// ---------------------------------------------------------------------------
+
+func (s *PostgresStore) UpsertCTLogEntries(ctx context.Context, targetID uuid.UUID, entries []domain.CTLogEntry) (int, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	inserted := 0
+	for _, e := range entries {
+		if e.ID == uuid.Nil {
+			e.ID = uuid.New()
+		}
+		ct, err := tx.Exec(ctx, `
+			INSERT INTO ct_log_entries (
+				id, target_id, domain_queried, ct_entry_id, issuer_ca_id, issuer_name,
+				common_name, name_values, serial_number, not_before, not_after,
+				entry_timestamp, unexpected_issuer, discovered_at
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+			ON CONFLICT (target_id, ct_entry_id) DO NOTHING
+		`,
+			e.ID, targetID, e.DomainQueried, e.CTEntryID, e.IssuerCAID, e.IssuerName,
+			e.CommonName, nonNilStrSlice(e.NameValues), e.SerialNumber, e.NotBefore, e.NotAfter,
+			e.EntryTimestamp, e.UnexpectedIssuer, e.DiscoveredAt,
+		)
+		if err != nil {
+			return 0, err
+		}
+		inserted += int(ct.RowsAffected())
+	}
+
+	_, err = tx.Exec(ctx, `UPDATE targets SET last_ct_sync_at = NOW(), updated_at = NOW() WHERE id = $1`, targetID)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return inserted, nil
+}
+
+func (s *PostgresStore) ListCTLogEntries(ctx context.Context, targetID uuid.UUID, unexpectedOnly bool, limit int) ([]domain.CTLogEntry, error) {
+	if limit <= 0 || limit > 250 {
+		limit = 100
+	}
+	q := `
+		SELECT id, target_id, domain_queried, ct_entry_id, issuer_ca_id, issuer_name,
+			common_name, name_values, serial_number, not_before, not_after,
+			entry_timestamp, unexpected_issuer, discovered_at
+		FROM ct_log_entries
+		WHERE target_id = $1
+	`
+	if unexpectedOnly {
+		q += " AND unexpected_issuer = TRUE"
+	}
+	q += " ORDER BY entry_timestamp DESC NULLS LAST, discovered_at DESC LIMIT $2"
+
+	rows, err := s.pool.Query(ctx, q, targetID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []domain.CTLogEntry
+	for rows.Next() {
+		var e domain.CTLogEntry
+		if err := rows.Scan(
+			&e.ID, &e.TargetID, &e.DomainQueried, &e.CTEntryID, &e.IssuerCAID, &e.IssuerName,
+			&e.CommonName, &e.NameValues, &e.SerialNumber, &e.NotBefore, &e.NotAfter,
+			&e.EntryTimestamp, &e.UnexpectedIssuer, &e.DiscoveredAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	if out == nil {
+		out = []domain.CTLogEntry{}
+	}
+	return out, rows.Err()
+}
+
+// ---------------------------------------------------------------------------
+// Distributed Job Queue (FOR UPDATE SKIP LOCKED + Lease Recovery)
+// ---------------------------------------------------------------------------
+
+func (s *PostgresStore) EnqueueJob(ctx context.Context, targetID uuid.UUID, jobType domain.JobType, priority int) (domain.ScanJob, error) {
+	var job domain.ScanJob
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO scan_jobs (id, target_id, job_type, status, priority)
+		VALUES ($1, $2, $3, 'pending', $4)
+		RETURNING id, target_id, job_type, status, priority, attempts, max_attempts,
+			run_after, locked_by, locked_until, last_error, created_at, updated_at
+	`, uuid.New(), targetID, string(jobType), priority).Scan(
+		&job.ID, &job.TargetID, &job.JobType, &job.Status, &job.Priority, &job.Attempts, &job.MaxAttempts,
+		&job.RunAfter, &job.LockedBy, &job.LockedUntil, &job.LastError, &job.CreatedAt, &job.UpdatedAt,
+	)
+	return job, err
+}
+
+func (s *PostgresStore) EnqueueDueScans(ctx context.Context) (int, error) {
+	// Atomically enqueue endpoint_scan jobs for enabled targets whose next_scan_at has elapsed
+	// and that don't already have a pending or running endpoint_scan job.
+	ct, err := s.pool.Exec(ctx, `
+		INSERT INTO scan_jobs (target_id, job_type, status, priority)
+		SELECT t.id, 'endpoint_scan', 'pending', 0
+		FROM targets t
+		WHERE t.enabled = TRUE
+		  AND t.next_scan_at <= NOW()
+		  AND NOT EXISTS (
+		      SELECT 1 FROM scan_jobs j
+		      WHERE j.target_id = t.id
+		        AND j.job_type = 'endpoint_scan'
+		        AND j.status IN ('pending', 'running')
+		  )
+	`)
+	if err != nil {
+		return 0, err
+	}
+	return int(ct.RowsAffected()), nil
+}
+
+func (s *PostgresStore) ClaimNextJob(ctx context.Context, workerID string, leaseDuration time.Duration) (*domain.ScanJob, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Reclaim expired worker leases first so crashed workers never stall jobs.
+	_, _ = tx.Exec(ctx, `
+		UPDATE scan_jobs
+		SET status = 'pending', locked_by = '', locked_until = NULL, updated_at = NOW()
+		WHERE status = 'running' AND locked_until < NOW()
+	`)
+
+	var job domain.ScanJob
+	leaseUntil := time.Now().UTC().Add(leaseDuration)
+	err = tx.QueryRow(ctx, `
+		WITH next_job AS (
+			SELECT id
+			FROM scan_jobs
+			WHERE status = 'pending' AND run_after <= NOW()
+			ORDER BY priority DESC, run_after ASC, created_at ASC
+			FOR UPDATE SKIP LOCKED
+			LIMIT 1
+		)
+		UPDATE scan_jobs j
+		SET status = 'running',
+		    locked_by = $1,
+		    locked_until = $2,
+		    attempts = j.attempts + 1,
+		    updated_at = NOW()
+		FROM next_job
+		WHERE j.id = next_job.id
+		RETURNING j.id, j.target_id, j.job_type, j.status, j.priority, j.attempts, j.max_attempts,
+			j.run_after, j.locked_by, j.locked_until, j.last_error, j.created_at, j.updated_at
+	`, workerID, leaseUntil).Scan(
+		&job.ID, &job.TargetID, &job.JobType, &job.Status, &job.Priority, &job.Attempts, &job.MaxAttempts,
+		&job.RunAfter, &job.LockedBy, &job.LockedUntil, &job.LastError, &job.CreatedAt, &job.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return &job, nil
+}
+
+func (s *PostgresStore) ExtendJobLease(ctx context.Context, jobID uuid.UUID, workerID string, leaseDuration time.Duration) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE scan_jobs
+		SET locked_until = $3, updated_at = NOW()
+		WHERE id = $1 AND locked_by = $2 AND status = 'running'
+	`, jobID, workerID, time.Now().UTC().Add(leaseDuration))
+	return err
+}
+
+func (s *PostgresStore) CompleteJob(ctx context.Context, jobID uuid.UUID) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE scan_jobs
+		SET status = 'completed', locked_until = NULL, updated_at = NOW()
+		WHERE id = $1
+	`, jobID)
+	return err
+}
+
+func (s *PostgresStore) FailJob(ctx context.Context, jobID uuid.UUID, errMsg string) error {
+	// Exponential backoff retry until attempts >= max_attempts, then dead-letter as 'failed'.
+	_, err := s.pool.Exec(ctx, `
+		UPDATE scan_jobs
+		SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
+		    run_after = CASE WHEN attempts >= max_attempts THEN run_after ELSE NOW() + make_interval(secs => (attempts * 30)) END,
+		    locked_by = '',
+		    locked_until = NULL,
+		    last_error = $2,
+		    updated_at = NOW()
+		WHERE id = $1
+	`, jobID, errMsg)
+	return err
+}
+
+// ---------------------------------------------------------------------------
+// Fleet Dashboard Overview
+// ---------------------------------------------------------------------------
+
+func (s *PostgresStore) GetDashboardOverview(ctx context.Context) (domain.DashboardOverview, error) {
+	ov := domain.DashboardOverview{
+		PostureBreakdown:         map[string]int{},
+		ConfidentialityBreakdown: map[string]int{},
+		AuthenticationBreakdown:  map[string]int{},
+		IssuerDistribution:       map[string]int{},
+		KeyAlgorithmDistribution: map[string]int{},
+		RecentDriftEvents:        []domain.DriftEvent{},
+	}
+
+	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM targets`).Scan(&ov.TotalTargets)
+	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM certificates WHERE is_ca = FALSE`).Scan(&ov.TotalCertificates)
+	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM scan_runs WHERE started_at >= NOW() - INTERVAL '24 hours'`).Scan(&ov.TotalScans24h)
+	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM drift_events WHERE acknowledged = FALSE`).Scan(&ov.UnacknowledgedDriftEvents)
+	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM certificates WHERE is_ca = FALSE AND not_after <= NOW() + INTERVAL '30 days'`).Scan(&ov.ExpiringWithin30Days)
+
+	// Aggregate across the latest scan run per target.
+	rows, err := s.pool.Query(ctx, `
+		WITH latest AS (
+			SELECT DISTINCT ON (target_id) *
+			FROM scan_runs
+			ORDER BY target_id, started_at DESC
+		)
+		SELECT quic_reachable, transport_divergence, multi_issuer_detected, ct_compliant,
+			conf_pqc_status, conf_pqc_score, auth_pqc_status, auth_pqc_score, overall_pqc_posture
+		FROM latest
+	`)
+	if err == nil {
+		defer rows.Close()
+		var count int
+		var confSum, authSum int
+		for rows.Next() {
+			var quic, div, multi, ct bool
+			var confStatus, authStatus, overall string
+			var confScore, authScore int
+			if err := rows.Scan(&quic, &div, &multi, &ct, &confStatus, &confScore, &authStatus, &authScore, &overall); err == nil {
+				count++
+				confSum += confScore
+				authSum += authScore
+				if quic {
+					ov.QUICEnabledTargets++
+				}
+				if div {
+					ov.TransportDivergenceCount++
+				}
+				if multi {
+					ov.MultiIssuerCount++
+				}
+				if !ct {
+					ov.CTNonCompliantCount++
+				}
+				if confStatus == string(domain.ConfPQCHybridDeployed) || confStatus == string(domain.ConfPQCQuantumReadyPure) {
+					ov.HybridPQCCapableTargets++
+				}
+				ov.PostureBreakdown[overall]++
+				ov.ConfidentialityBreakdown[confStatus]++
+				ov.AuthenticationBreakdown[authStatus]++
+			}
+		}
+		if count > 0 {
+			ov.AvgConfidentialityPQCScore = float64(confSum) / float64(count)
+			ov.AvgAuthenticationPQCScore = float64(authSum) / float64(count)
+		}
+	}
+
+	// Issuer & key algorithm distribution on leaf certs.
+	iRows, err := s.pool.Query(ctx, `SELECT COALESCE(NULLIF(issuer_cn,''), issuer_org, 'Unknown'), COUNT(*) FROM certificates WHERE is_ca = FALSE GROUP BY 1 ORDER BY 2 DESC LIMIT 12`)
+	if err == nil {
+		defer iRows.Close()
+		for iRows.Next() {
+			var k string
+			var v int
+			if iRows.Scan(&k, &v) == nil {
+				ov.IssuerDistribution[k] = v
+			}
+		}
+	}
+
+	kRows, err := s.pool.Query(ctx, `SELECT CASE WHEN pub_key_bits > 0 THEN pub_key_alg || '-' || pub_key_bits::text ELSE pub_key_alg END, COUNT(*) FROM certificates WHERE is_ca = FALSE GROUP BY 1 ORDER BY 2 DESC LIMIT 12`)
+	if err == nil {
+		defer kRows.Close()
+		for kRows.Next() {
+			var k string
+			var v int
+			if kRows.Scan(&k, &v) == nil {
+				ov.KeyAlgorithmDistribution[k] = v
+			}
+		}
+	}
+
+	if recent, err := s.ListDriftEvents(ctx, nil, false, 15); err == nil {
+		ov.RecentDriftEvents = recent
+	}
+
+	return ov, nil
+}
+
+// ---------------------------------------------------------------------------
+// Real-Time SSE Pub/Sub via PostgreSQL LISTEN/NOTIFY
+// ---------------------------------------------------------------------------
+
+func (s *PostgresStore) SubscribeEvents(ctx context.Context) (<-chan string, error) {
+	ch := make(chan string, 64)
+	go func() {
+		defer close(ch)
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			conn, err := pgx.Connect(ctx, s.dbURL)
+			if err != nil {
+				s.logger.Warn("postgres LISTEN connect failed, retrying", "err", err)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(3 * time.Second):
+					continue
+				}
+			}
+			if _, err := conn.Exec(ctx, "LISTEN keypath_events"); err != nil {
+				_ = conn.Close(context.Background())
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(3 * time.Second):
+					continue
+				}
+			}
+
+			for {
+				notif, err := conn.WaitForNotification(ctx)
+				if err != nil {
+					_ = conn.Close(context.Background())
+					break
+				}
+				select {
+				case ch <- notif.Payload:
+				default:
+					// Drop if slow SSE consumer lags to avoid blocking PG listener.
+				}
+			}
+		}
+	}()
+	return ch, nil
+}
+
+func nonNilStrSlice(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
+}

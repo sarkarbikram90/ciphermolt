@@ -1,0 +1,19 @@
+# Binaries & build outputs
+/bin/
+*.exe
+*.out
+*.cbom.json
+*.report.json
+
+# Frontend
+web/node_modules/
+web/dist/
+web/.vite/
+*.tsbuildinfo
+
+# Environment & IDE
+.env
+.env.local
+.DS_Store
+.vscode/
+.idea/

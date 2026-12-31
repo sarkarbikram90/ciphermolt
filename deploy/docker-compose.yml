@@ -1,0 +1,76 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-keypath}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-keypath}
+      POSTGRES_DB: ${POSTGRES_DB:-keypath_discovery}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-keypath} -d ${POSTGRES_DB:-keypath_discovery}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      KEYPATH_ENV: production
+      KEYPATH_HTTP_ADDR: ":8080"
+      KEYPATH_STORAGE_MODE: postgres
+      DATABASE_URL: postgres://${POSTGRES_USER:-keypath}:${POSTGRES_PASSWORD:-keypath}@postgres:5432/${POSTGRES_DB:-keypath_discovery}?sslmode=disable
+      KEYPATH_CORS_ORIGINS: "http://localhost:3000,http://localhost:5173"
+      KEYPATH_PROBE_TIMEOUT: "10s"
+    ports:
+      - "8080:8080"
+
+  worker:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-keypath}:${POSTGRES_PASSWORD:-keypath}@postgres:5432/${POSTGRES_DB:-keypath_discovery}?sslmode=disable
+      KEYPATH_WORKER_CONCURRENCY: "8"
+      KEYPATH_POLL_INTERVAL: "2s"
+      KEYPATH_SCHEDULER_INTERVAL: "30s"
+      KEYPATH_PROBE_TIMEOUT: "10s"
+    deploy:
+      replicas: 2
+
+  web:
+    build:
+      context: ../web
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - "3000:80"
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    restart: unless-stopped
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9091:9090"
+    depends_on:
+      - api
+      - worker
+
+volumes:
+  pgdata:

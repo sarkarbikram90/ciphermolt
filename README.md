@@ -1,0 +1,124 @@
+# Keypath Discovery
+
+**Production-grade TLS 1.3, QUIC/HTTP/3, X.509 Certificate Discovery, Certificate Transparency, CycloneDX CBOM, and Dual-Plane Post-Quantum Cryptography (PQC) Assessment Platform.**
+
+Built with **Go (1.27+)**, **PostgreSQL 17**, and **React + TypeScript**.
+
+---
+
+## Why Keypath Discovery?
+
+Most certificate and TLS scanners only probe TCP port 443 and stop at X.509 metadata. In production, modern browsers negotiate **QUIC/HTTP/3** with **hybrid post-quantum key exchange (`X25519MLKEM768`)** while server authentication remains classical (RSA-2048 / ECDSA).
+
+- A **certificate-only inventory** sees RSA-2048 and misses deployed hybrid PQC key exchange.
+- A **TCP-only scanner** misses QUIC/HTTP/3 configurations and transport divergence between TCP and UDP edges.
+- A **handshake-only PQC check** overlooks classical authentication dependencies, multi-CA edge discrepancies, key reuse across renewals, and CA/B Forum short-lived certificate deadlines.
+
+**Keypath Discovery captures all of them in a single horizontally scalable platform.**
+
+---
+
+## Core Capabilities
+
+| # | Capability | Implementation Highlights |
+|---|---|---|
+| **1** | **X.509 Certificate Discovery & Inventory** | Content-addressed PostgreSQL inventory keyed by `cert_sha256` with `spki_sha256` public-key genealogy, SANs, AIA/OCSP/CRL, DV/OV/EV inference, PEM archival, and CA/B Forum lifetime readiness (`200d` Mar 2026 / `100d` Mar 2027 / `47d` Mar 2029). |
+| **2** | **TLS 1.3 & QUIC/HTTP/3 Assessment** | Concurrent dual-transport engine probing **both TCP TLS** (`crypto/tls`) and **QUIC/HTTP/3 over UDP** (`quic-go`) across resolved IPv4/IPv6 addresses, with automatic HTTP `Alt-Svc` QUIC port discovery and transport parity/divergence alerting. |
+| **3** | **Hybrid Post-Quantum Negotiation Detection** | Native Go 1.27 RFC 10024 hybrid & pure PQC group negotiation + active capability matrix (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `MLKEM1024`) with TLS 1.3 `HelloRetryRequest` (HRR) penalty tracking. |
+| **4** | **Certificate Chain Analysis** | Always-capture peer chain inspection with explicit system root verification, ordered leaf → intermediate → root graph, missing-intermediate detection, root-on-wire flags, weak crypto checks, and soonest-expiring link tracking. |
+| **5** | **Multi-Issuer & Certificate Rotation Detection** | Detects multi-CA edge deployments across IPs/transports (e.g., CDN split-CA serving), and distinguishes **key rotation** (`cert_sha256` + `spki_sha256` both changed) from **key reuse** (`cert_sha256` changed, `spki_sha256` unchanged). |
+| **6** | **Certificate Transparency Monitoring** | Full RFC 6962 binary SCT decoding across all 3 delivery channels (X.509 embedded OID `1.3.6.1.4.1.11129.2.4.2`, TLS extension, and OCSP stapling), Chrome/Apple CT policy verification, plus an active `crt.sh` CT log monitor flagging unexpected CAs and shadow subdomains. |
+| **7** | **Cryptographic Bill of Materials (CBOM)** | Per-target and enterprise portfolio-wide **CycloneDX 1.6 CBOM** JSON export modeling services, TCP/QUIC protocols, algorithms with `classicalSecurityLevel` & `nistQuantumSecurityLevel`, X.509 certificates, and dependency graphs. |
+| **8** | **Separate PQC Assessments (Confidentiality vs. Authentication)** | Independent 0–100 scorecards and classifications for **Confidentiality / Key Establishment (HNDL Protection)** and **Authentication / Identity (TLS Handshake Signature & X.509 Chain)** — preventing false "quantum-safe" claims. |
+
+---
+
+## Architecture
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full architecture diagrams, scaling model, and database design.
+
+- **`cmd/api`**: Stateless REST + SSE + Prometheus (`/metrics`) server backed by PostgreSQL `pgxpool` and `LISTEN/NOTIFY` real-time updates.
+- **`cmd/worker`**: Horizontally scalable worker pool claiming scan & CT jobs via PostgreSQL `FOR UPDATE SKIP LOCKED` with lease heartbeats, automatic dead-worker recovery, and recurring scheduling.
+- **`cmd/cli`**: Standalone zero-DB CLI (`keypath-cli`) for instant local/CI dual-transport probes and CycloneDX 1.6 CBOM generation.
+- **`web/`**: React 19 + TypeScript + Vite + Tailwind CSS + Recharts security operations console.
+
+---
+
+## Quick Start
+
+### Option 1 — Full Production Stack with Docker Compose (PostgreSQL 17 + API + Workers + React + Prometheus)
+
+```bash
+docker compose -f deploy/docker-compose.yml up --build -d
+```
+
+- **Web Console:** http://localhost:3000
+- **REST API & Metrics:** http://localhost:8080/healthz · http://localhost:8080/metrics
+- **Prometheus:** http://localhost:9091
+
+### Option 2 — Standalone CLI (Zero Dependencies)
+
+```bash
+go run ./cmd/cli scan www.amazon.in --depth standard --cbom amazon.cbom.json
+```
+
+Example output:
+```text
+========================================================================
+ KEYPATH DISCOVERY REPORT — www.amazon.in:443 (390ms)
+========================================================================
+ HTTP Alt-Svc        : h3=":443"; ma=86400 (QUIC port: 443)
+ Transports          : TCP TLS=true | QUIC/HTTP/3=true | Divergence=false
+ Observed Issuers    : Amazon RSA 2048 M04 (Multi-Issuer=false)
+ CT Compliance       : true
+
+[Dual-Plane Post-Quantum Assessment]
+ Overall Posture     : PARTIALLY_MIGRATED_HNDL_PROTECTED
+ 1. Confidentiality  : HYBRID_PQC_DEPLOYED      (Score: 93/100 | HNDL Protected: true | Parity: PARITY)
+    TCP KEX=X25519MLKEM768     QUIC KEX=X25519MLKEM768     Cipher=TLS_AES_128_GCM_SHA256
+ 2. Authentication   : CLASSICAL_MODERN         (Score: 57/100 | Quantum Auth: false | Trusted: true)
+    Leaf=RSA-2048  CertSig=SHA256-RSA  ServerSig=RSA-PSS (SHA-256/384)  Lifetime=198d (COMPLIANT_200D)
+```
+
+### Option 3 — Local Dev Mode (Go API + Vite React)
+
+```bash
+# Terminal 1 — API with PostgreSQL (or set KEYPATH_STORAGE_MODE=memory for ephemeral local preview)
+KEYPATH_STORAGE_MODE=memory KEYPATH_EMBEDDED_WORKER=true go run ./cmd/api
+
+# Terminal 2 — React Dev Server (proxies /api -> localhost:8080)
+cd web && npm install && npm run dev
+```
+
+---
+
+## REST & SSE API Reference
+
+| Method | Endpoint | Description |
+|---|---|---|
+| `GET` | `/api/v1/dashboard` | Fleet KPIs, dual-plane PQC averages, CA/algorithm distributions, recent drift alerts |
+| `GET` / `POST` | `/api/v1/targets` | List or register monitored TLS/QUIC endpoints |
+| `POST` | `/api/v1/targets/{id}/scan?sync=true` | Run immediate scan (inline with `sync=true`, or enqueued to workers) |
+| `POST` | `/api/v1/targets/{id}/ct-sync?sync=true` | Sync public Certificate Transparency logs (`crt.sh`) for domain & subdomains |
+| `POST` | `/api/v1/scans/instant` | Ad-hoc dual-transport TCP TLS + QUIC/HTTP/3 probe |
+| `GET` | `/api/v1/scans/{id}` | Full scan detail (TCP & QUIC probes, PQC group matrix, chain, SCTs, dual-plane PQC) |
+| `GET` | `/api/v1/certificates` | Searchable/filterable X.509 certificate inventory |
+| `GET` | `/api/v1/certificates/{sha256}` | Full X.509 details, PEM, and SPKI public-key reuse genealogy |
+| `GET` | `/api/v1/drift` | Rotation, key-reuse, multi-issuer, transport divergence & PQC drift events |
+| `POST` | `/api/v1/drift/{id}/ack` | Acknowledge a drift event |
+| `GET` | `/api/v1/targets/{id}/cbom` | Target-scoped CycloneDX 1.6 CBOM JSON |
+| `GET` | `/api/v1/cbom/export` | Portfolio-wide CycloneDX 1.6 CBOM JSON (`?download=true`) |
+| `GET` | `/api/v1/events/stream` | Real-time Server-Sent Events backed by PostgreSQL `LISTEN/NOTIFY` |
+| `GET` | `/metrics` | Prometheus metrics (`keypath_scans_total`, `keypath_probe_duration_seconds`, `keypath_drift_events_total`) |
+
+---
+
+## Kubernetes Deployment
+
+Hardened Kubernetes manifests with non-root distroless containers, `readOnlyRootFilesystem`, liveness/readiness probes, and HorizontalPodAutoscalers for both `keypath-api` and `keypath-worker` are located in [`deploy/k8s/deployment.yaml`](deploy/k8s/deployment.yaml).
+
+---
+
+## License
+
+Apache License 2.0 — see [LICENSE](LICENSE).
