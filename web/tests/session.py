@@ -1,4 +1,5 @@
 """Production auth smoke test. Uses only loopback services and a missing identity fixture."""
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -11,11 +12,12 @@ from playwright.sync_api import sync_playwright
 
 root = Path(__file__).resolve().parents[2]
 viewer = secrets.token_hex(24)
+operator = secrets.token_hex(24)
 admin = secrets.token_hex(24)
 api = "http://127.0.0.1:18080"
 web = "http://127.0.0.1:15173"
 env = dict(os.environ, KEYPATH_AUTH_MODE="apikey", KEYPATH_ENV="production",
-           KEYPATH_API_KEYS=f"viewer:{viewer},admin:{admin}", KEYPATH_STORAGE_MODE="postgres" if os.getenv("TEST_SESSION_DB") else "memory",
+           KEYPATH_API_KEYS=f"viewer:{viewer},admin:{admin},operator:{operator}", KEYPATH_STORAGE_MODE="postgres" if os.getenv("TEST_SESSION_DB") else "memory",
            KEYPATH_HTTP_ADDR="127.0.0.1:18080", KEYPATH_API_METRICS_ADDR="127.0.0.1:19092")
 
 
@@ -42,7 +44,7 @@ def post(path, body):
 
 
 def run(browser):
-    page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    page = browser.new_page(timezone_id="UTC", viewport={"width": 1440, "height": 1000})
     page.set_default_timeout(20000)
     requests, errors = [], []
     page.on("pageerror", lambda err: errors.append(str(err)))
@@ -76,6 +78,40 @@ def run(browser):
     assert viewer not in page.evaluate("JSON.stringify([localStorage,sessionStorage])")
     page.get_by_role("button", name="Sign out").click()
     page.get_by_label("API key or JWT").wait_for()
+
+    def signin(token):
+        page.get_by_label("API key or JWT").fill(token)
+        page.get_by_role("button", name="Connect").click()
+        page.get_by_role("button", name="Services & rehearsals").click()
+
+    signin(operator)
+    page.get_by_label("Service name").fill("Payments")
+    page.get_by_label("Technical owner").fill("Gateway")
+    page.get_by_label("Business owner").fill("Finance")
+    page.get_by_label("Confidentiality period").fill("3650")
+    page.get_by_label("fixture.invalid:443 · tcp_tls").check()
+    page.get_by_label("fixture.invalid:443 · quic_http3").check()
+    page.get_by_role("button", name="Save service").click()
+    page.get_by_text("Payments · investigate").wait_for()
+    page.get_by_text("Observed 0/2").wait_for()
+    page.get_by_text("Plan a staging rehearsal").click()
+    page.get_by_label("Change ticket").fill("CHG-2026")
+    page.get_by_label("Canary configuration").fill("candidate")
+    page.get_by_label("Recovery configuration").fill("stable")
+    for name,minutes in [("start", -20), ("end", 60)]:
+        page.get_by_label("Window "+name).fill((datetime.now(timezone.utc)+timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M"))
+    page.get_by_role("button", name="Submit for approval").click()
+    page.get_by_text("CHG-2026 · hybrid_kex X25519MLKEM768 · planned").wait_for()
+    page.get_by_role("button", name="Sign out").click()
+    signin(admin)
+    page.get_by_role("button", name="Approve plan and recovery").click()
+    page.get_by_text("Record baseline").wait_for()
+    with page.expect_download() as download:
+        page.get_by_role("button", name="Export service evidence").click()
+    with open(download.value.path()) as data:
+        service=json.load(data)
+    assert service['revision'] == 3 and service['changes'][0]['status'] == 'approved'
+    print("PASS service creation, two paths, operator plan, admin approval and JSON export")
     assert not errors, errors
 
 
