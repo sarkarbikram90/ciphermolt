@@ -445,16 +445,23 @@ func (s *Server) handleBlastRadius(w http.ResponseWriter, r *http.Request) {
 func (s *Server) resolveProbeContext(ctx context.Context, target domain.Target) scanner.ProbeContext {
 	pctx := scanner.ProbeContext{Exposure: target.Exposure}
 	if target.CABundleID != nil {
+		pctx.ConfigError = "Configured CA bundle unavailable"
 		if bundle, err := s.repo.GetCABundle(ctx, *target.CABundleID); err == nil {
 			if pool, _, _, err := scanner.ParseCABundlePEM(bundle.PEMBundle); err == nil {
+				pctx.ConfigError = ""
 				pctx.CustomRoots = pool
 				pctx.CABundleName = bundle.Name
 			}
 		}
 	}
+	if pctx.ConfigError != "" {
+		return pctx
+	}
 	if target.MTLSProfileID != nil {
+		pctx.ConfigError = "Configured mTLS identity unavailable"
 		if prof, err := s.repo.GetMTLSProfile(ctx, *target.MTLSProfileID); err == nil {
 			if cert, _, _, _, err := scanner.LoadMTLSClientCert(prof.CertSource, prof.KeySource); err == nil {
+				pctx.ConfigError = ""
 				pctx.ClientCert = &cert
 				pctx.MTLSProfileName = prof.Name
 			} else {

@@ -134,15 +134,15 @@ func TestAuthenticatorAPIKeyAndJWTRBAC(t *testing.T) {
 		t.Fatalf("expected 401 rejecting ?api_key on non-SSE route, got %d", rec.Code)
 	}
 
-	// 5. Query-string credentials ARE permitted strictly on /api/v1/events/stream (EventSource support).
+	// 5. Require header authentication even for the event stream.
 	sseHandler := apiAuth.AuthenticateMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/events/stream?api_key=kp_v_secret", nil)
 	rec = httptest.NewRecorder()
 	sseHandler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 for ?api_key on SSE stream route, got %d", rec.Code)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for ?api_key on SSE stream route, got %d", rec.Code)
 	}
 
 	// 6. Short JWT secret (<32 bytes) MUST be rejected.

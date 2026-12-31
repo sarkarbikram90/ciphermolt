@@ -62,6 +62,7 @@ func CurrentMTLSPolicy() MTLSLoaderPolicy {
 
 // ProbeContext carries per-scan enterprise Private PKI trust roots and optional mTLS identity.
 type ProbeContext struct {
+	ConfigError     string
 	Exposure        domain.Exposure
 	CustomRoots     *x509.CertPool
 	CABundleName    string
@@ -345,7 +346,7 @@ func (o *mtlsObserver) GetClientCertificate(cri *tls.CertificateRequestInfo) (*t
 	}
 
 	if o.clientCert != nil {
-		o.details.Authenticated = true
+		o.details.Presented = true
 		return o.clientCert, nil
 	}
 	return &tls.Certificate{}, nil
@@ -368,5 +369,7 @@ func (o *mtlsObserver) Snapshot(dialErr error) *domain.MTLSDetails {
 		return nil
 	}
 	cp := o.details
+	// TLS 1.3 can deliver a server rejection after Dial returns.
+	cp.Authenticated = false
 	return &cp
 }

@@ -81,7 +81,8 @@ func ProbeSTARTTLS(
 	mtlsObs := newMTLSObserver(pctx)
 	tlsConf := &tls.Config{
 		ServerName:           sni,
-		InsecureSkipVerify:   true, // Capture peer cert even if untrusted; verify via AnalyzeChainWithRoots.
+		RootCAs:              pctx.CustomRoots,
+		InsecureSkipVerify:   pctx.ClientCert == nil, // Inspect untrusted peers only when no client identity is offered.
 		MinVersion:           tls.VersionTLS10,
 		CurvePreferences:     DefaultBrowserCurvePreferences,
 		GetClientCertificate: mtlsObs.GetClientCertificate,

@@ -23,6 +23,10 @@ export const PostureBadge: React.FC<{ posture: string }> = ({ posture }) => {
       bg: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
       label: 'Classical Modern',
     },
+    INCOMPLETE_COVERAGE: {
+      bg: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+      label: 'Partial or unknown coverage',
+    },
     AT_RISK: {
       bg: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
       label: 'At Risk',
@@ -95,9 +99,10 @@ export const SeverityBadge: React.FC<{ severity: string }> = ({ severity }) => {
 
 export const CABLifetimeBadge: React.FC<{ status: string; days?: number }> = ({ status, days }) => {
   const map: Record<string, { cls: string; text: string }> = {
-    COMPLIANT_47D: { cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30', text: '2029 Ready (<=47d)' },
-    COMPLIANT_100D: { cls: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30', text: '2027 Ready (<=100d)' },
-    COMPLIANT_200D: { cls: 'bg-sky-500/15 text-sky-300 border-sky-500/30', text: '2026 Compliant (<=200d)' },
+    COMPLIANT_47D: { cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30', text: 'Within limit (<=47d)' },
+    COMPLIANT_100D: { cls: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30', text: 'Within limit (<=100d)' },
+    COMPLIANT_200D: { cls: 'bg-sky-500/15 text-sky-300 border-sky-500/30', text: 'Within limit (<=200d)' },
+    COMPLIANT_398D: { cls: 'bg-sky-500/15 text-sky-300', text: 'Within limit (<=398d)' },
     LEGACY_398D: { cls: 'bg-amber-500/15 text-amber-300 border-amber-500/30', text: 'Legacy (>200d)' },
     EXCEEDS_398D: { cls: 'bg-rose-500/15 text-rose-300 border-rose-500/30', text: 'Non-Compliant (>398d)' },
     CA_CERT: { cls: 'bg-slate-700/40 text-slate-300 border-slate-600/40', text: 'CA Cert' },

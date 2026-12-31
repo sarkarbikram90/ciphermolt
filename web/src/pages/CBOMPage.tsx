@@ -53,12 +53,12 @@ export const CBOMPage: React.FC = () => {
           >
             <Code2 className="h-3.5 w-3.5" /> {showRaw ? 'Table View' : 'Raw JSON'}
           </button>
-          <a
-            href={api.portfolioCBOMDownloadURL()}
+          <button
+            onClick={() => void api.downloadCBOM()}
             className="inline-flex items-center gap-1.5 rounded-lg bg-violet-500 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-violet-400"
           >
             <Download className="h-3.5 w-3.5" /> Download .cbom.json
-          </a>
+          </button>
         </div>
       </div>
 
@@ -68,7 +68,7 @@ export const CBOMPage: React.FC = () => {
             <span className="inline-flex items-center gap-1.5 text-violet-300 font-semibold">
               <FileJson className="h-4 w-4" /> {doc.bomFormat} v{doc.specVersion}
             </span>
-            <span className="text-slate-400">Components: <strong className="text-white">{doc.components.length}</strong></span>
+            <span className="text-slate-400">Services {doc.services?.length || 0} · Components <strong className="text-white">{doc.components.length}</strong></span>
             <span className="text-slate-400">Dependencies: <strong className="text-white">{doc.dependencies.length}</strong></span>
           </div>
           <div className="flex gap-1.5">

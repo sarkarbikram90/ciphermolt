@@ -158,6 +158,11 @@ func (s *Server) buildRouter() *chi.Mux {
 		requireOperator := s.auth.RequireRole(security.RoleOperator)
 		requireAdmin := s.auth.RequireRole(security.RoleAdmin)
 
+		api.With(requireViewer).Get("/services", s.handleServices)
+		api.With(requireOperator).Post("/services", s.handleCreateService)
+		api.With(requireOperator).Post("/services/{id}/changes", s.handleChange)
+		api.With(requireAdmin).Post("/services/{id}/changes/{change}/approve", s.handleChange)
+		api.With(requireOperator).Post("/services/{id}/changes/{change}/{stage:baseline|canary|rollback}", s.handleChange)
 		api.With(requireViewer).Get("/dashboard", s.handleDashboard)
 		api.With(requireViewer).Get("/security/policy", s.handleSecurityPolicy)
 		api.With(requireViewer).Get("/analytics/blast-radius", s.handleBlastRadius)
@@ -440,6 +445,10 @@ func (s *Server) handleUpdateTarget(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
+	if rev := strings.Trim(r.Header.Get("If-Match"), "\""); rev != "" && rev != existing.UpdatedAt.UTC().Format(time.RFC3339Nano) {
+		writeError(w, http.StatusConflict, "target changed; reload before saving")
+		return
+	}
 	if patch.Exposure != nil {
 		existing.Exposure = *patch.Exposure
 	}
@@ -490,6 +499,10 @@ func (s *Server) handleUpdateTarget(w http.ResponseWriter, r *http.Request) {
 	}
 
 	updated, err := s.repo.UpdateTarget(r.Context(), existing)
+	if errors.Is(err, store.ErrConflict) {
+		writeError(w, http.StatusConflict, "target changed; reload before saving")
+		return
+	}
 	if err != nil {
 		s.writeInternalError(w, r, "update target", err)
 		return
@@ -1019,7 +1032,7 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 				w.Header().Set("Vary", "Origin")
 			}
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Request-ID")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, If-Match, X-Request-ID")
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)

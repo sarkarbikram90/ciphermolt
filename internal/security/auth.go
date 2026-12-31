@@ -224,11 +224,6 @@ func (a *Authenticator) verifyAPIKey(r *http.Request) (Principal, error) {
 			token = strings.TrimSpace(authHdr[7:])
 		}
 	}
-	// Restrict query-string credentials strictly to the EventSource SSE endpoint
-	// (browser EventSource API does not allow custom headers).
-	if token == "" && r.URL.Path == "/api/v1/events/stream" {
-		token = strings.TrimSpace(r.URL.Query().Get("api_key"))
-	}
 	if token == "" {
 		return Principal{}, errors.New("missing X-API-Key or Bearer token")
 	}
@@ -296,10 +291,6 @@ func (a *Authenticator) verifyJWT(r *http.Request) (Principal, error) {
 	token := ""
 	if strings.HasPrefix(strings.ToLower(authHdr), "bearer ") {
 		token = strings.TrimSpace(authHdr[7:])
-	}
-	// Restrict query-string JWTs strictly to the SSE stream endpoint.
-	if token == "" && r.URL.Path == "/api/v1/events/stream" {
-		token = strings.TrimSpace(r.URL.Query().Get("token"))
 	}
 	if token == "" {
 		return Principal{}, errors.New("missing Bearer JWT")

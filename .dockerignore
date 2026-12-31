@@ -1,0 +1,7 @@
+
+.git
+deploy/mtls
+**/.env
+**/*.key
+web/node_modules
+web/dist

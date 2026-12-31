@@ -56,7 +56,7 @@ func ParseCertificate(cert *x509.Certificate, now time.Time) domain.CertificateR
 	certHash := sha256.Sum256(cert.Raw)
 	spkiHash := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
 
-	lifetimeDays := int(math.Round(cert.NotAfter.Sub(cert.NotBefore).Hours() / 24.0))
+	lifetimeDays := validityDays(cert.NotBefore, cert.NotAfter)
 	daysRemaining := int(math.Floor(cert.NotAfter.Sub(now).Hours() / 24.0))
 
 	pubAlg, pubBits, pubCurve, pubPQC := extractPublicKeyInfo(cert)
@@ -120,7 +120,7 @@ func ParseCertificate(cert *x509.Certificate, now time.Time) domain.CertificateR
 		OCSPURLs:          nonNilSlice(cert.OCSPServer),
 		CRLURLs:           nonNilSlice(cert.CRLDistributionPoints),
 		PolicyOIDs:        policyOIDs,
-		CABLifetimeStatus: classifyCABLifetime(lifetimeDays, cert.IsCA),
+		CABLifetimeStatus: PublicValidity(cert.NotBefore, cert.NotAfter, cert.IsCA),
 		EmbeddedSCTCount:  len(embeddedSCTs),
 		RawPEM:            string(pemBlock),
 		FirstSeenAt:       now.UTC(),
@@ -250,27 +250,32 @@ func inferValidationLevel(cert *x509.Certificate, policyOIDs []string) string {
 	return "UNKNOWN"
 }
 
-// classifyCABLifetime checks certificate validity against the CA/Browser Forum reduction schedule:
-//   - <= 47 days  (March 15, 2029 target)
-//   - <= 100 days (March 15, 2027 target)
-//   - <= 200 days (March 15, 2026 limit)
-//   - <= 398 days (legacy pre-2026 limit)
-func classifyCABLifetime(lifetimeDays int, isCA bool) string {
-	if isCA {
+// PublicValidity applies the subscriber limit by issuance date. The caller
+// uses NotBefore as a documented proxy when no issuance record is available.
+func validityDays(start, end time.Time) int {
+	elapsed := end.Sub(start)
+	if elapsed <= 0 {
+		return 0
+	}
+	return int(1 + (elapsed-1)/(24*time.Hour))
+}
+func PublicValidity(issued, end time.Time, ca bool) string {
+	if ca {
 		return "CA_CERT"
 	}
-	switch {
-	case lifetimeDays <= 47:
-		return "COMPLIANT_47D"
-	case lifetimeDays <= 100:
-		return "COMPLIANT_100D"
-	case lifetimeDays <= 200:
-		return "COMPLIANT_200D"
-	case lifetimeDays <= 398:
-		return "LEGACY_398D"
-	default:
-		return "EXCEEDS_398D"
+	if issued.IsZero() || !end.After(issued) {
+		return "INVALID_PERIOD"
 	}
+	limit := 398
+	for _, rule := range []struct{ year, days int }{{2026, 200}, {2027, 100}, {2029, 47}} {
+		if !issued.Before(time.Date(rule.year, 3, 15, 0, 0, 0, 0, time.UTC)) {
+			limit = rule.days
+		}
+	}
+	if end.Sub(issued) > time.Duration(limit)*24*time.Hour {
+		return fmt.Sprintf("EXCEEDS_%dD", limit)
+	}
+	return fmt.Sprintf("COMPLIANT_%dD", limit)
 }
 
 func formatKeyUsage(ku x509.KeyUsage) []string {

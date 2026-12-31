@@ -61,7 +61,8 @@ func ProbeQUICHTTP3WithContext(
 	addr := net.JoinHostPort(ip, strconv.Itoa(port))
 	tlsConf := &tls.Config{
 		ServerName:           sni,
-		InsecureSkipVerify:   true,
+		RootCAs:              pctx.CustomRoots,
+		InsecureSkipVerify:   pctx.ClientCert == nil, // Inspect untrusted peers only when no client identity is offered.
 		MinVersion:           tls.VersionTLS13,
 		NextProtos:           []string{"h3", "h3-29"},
 		CurvePreferences:     curves,
@@ -144,7 +145,8 @@ func ProbeQUICGroupMatrix(
 			addr := net.JoinHostPort(ip, strconv.Itoa(port))
 			tlsConf := &tls.Config{
 				ServerName:         sni,
-				InsecureSkipVerify: true,
+				RootCAs:            pctx.CustomRoots,
+				InsecureSkipVerify: pctx.ClientCert == nil, // Inspect untrusted peers only when no client identity is offered.
 				MinVersion:         tls.VersionTLS13,
 				NextProtos:         []string{"h3", "h3-29"},
 				CurvePreferences:   []tls.CurveID{cid},

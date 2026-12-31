@@ -128,9 +128,9 @@ export const DashboardPage: React.FC<Props> = ({
         />
         <KPICard
           icon={<Radio className="h-5 w-5 text-emerald-400" />}
-          label="Hybrid PQC & Agility"
+          label="Hybrid & estimated readiness"
           value={`${ov.hybrid_pqc_capable_targets} · ${Math.round(ov.avg_crypto_agility_score)}/100`}
-          sub={`${ov.quic_enabled_targets} QUIC/H3 · Avg Crypto-Agility`}
+          sub={`${ov.quic_enabled_targets} QUIC/H3 · Avg estimated readiness`}
           onClick={() => onNavigate('discovery')}
         />
         <KPICard
@@ -198,7 +198,7 @@ export const DashboardPage: React.FC<Props> = ({
                   Plane B — Authentication (Signatures & X.509 Chain)
                 </h3>
                 <p className="text-xs text-slate-400">
-                  Evaluates server handshake signature, X.509 leaf/CA crypto, CT compliance & CLM agility
+                  Evaluates server handshake signature, X.509 leaf/CA crypto, CT verification & lifecycle estimates
                 </p>
               </div>
             </div>

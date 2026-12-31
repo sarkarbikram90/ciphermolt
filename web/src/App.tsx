@@ -14,7 +14,8 @@ import {
   Zap,
 } from 'lucide-react';
 import type { DashboardOverview, Exposure, Protocol, ScanRun, Target } from './types';
-import { api } from './api/client';
+import { ServicesPage } from './pages/ServicesPage';
+import { api, setCredential, watchUpdates } from './api/client';
 import { DashboardPage } from './pages/DashboardPage';
 import { TargetsPage } from './pages/TargetsPage';
 import { ScanDetailPage } from './pages/ScanDetailPage';
@@ -26,6 +27,7 @@ import { EnterprisePKIPage } from './pages/EnterprisePKIPage';
 import { DiscoveryAndBlastRadiusPage } from './pages/DiscoveryAndBlastRadiusPage';
 
 type Tab =
+  | 'services'
   | 'dashboard'
   | 'targets'
   | 'discovery'
@@ -37,6 +39,52 @@ type Tab =
   | 'scan_detail';
 
 export function App() {
+  const [state, setState] = useState<'loading' | 'login' | 'ok'>('loading');
+  const [error, setError] = useState('');
+  const login = useCallback(async (value: string, signal?: AbortSignal) => {
+    setCredential(value);
+    setError('');
+    try {
+      await api.getDashboard();
+      if (!signal?.aborted) setState('ok');
+    } catch (e) {
+      if (signal?.aborted) return;
+      setCredential('');
+      setState('login');
+      if (value || !String(e).match(/401|unauthoriz|missing .*token|missing .*JWT/i)) setError(String(e));
+    }
+  }, []);
+  useEffect(() => {
+    const stop = new AbortController();
+    const logout = () => setState('login');
+    window.addEventListener('keypath-signout', logout);
+    void login('', stop.signal);
+    return () => { stop.abort(); window.removeEventListener('keypath-signout', logout); };
+  }, [login]);
+  if (state === 'ok') return <Workspace signOut={() => { setCredential(''); setState('login'); }} />;
+  return <main className="min-h-screen grid place-items-center bg-slate-950 text-slate-100">
+    <form className="w-full max-w-sm space-y-5 rounded-xl border border-slate-800 bg-slate-900 p-7" onSubmit={e => {
+      e.preventDefault();
+      const value = new FormData(e.currentTarget).get('token');
+      e.currentTarget.reset();
+      setState('loading');
+      void login(String(value || ''));
+    }}>
+      <ShieldCheck className="text-cyan-400" />
+      <h1 className="text-xl font-semibold">Keypath Discovery</h1>
+      {state === 'loading' ? <p>Connecting…</p> : <>
+        <label className="block text-sm">API key or JWT
+          <input name="token" type="password" autoComplete="off" className="mt-2 block w-full rounded bg-slate-950 p-3" autoFocus />
+        </label>
+        <p className="text-xs text-slate-400">Credentials stay in memory until you sign out or reload. For local development without authentication, leave this blank.</p>
+        {error && <p role="alert" className="text-rose-300 text-sm">{error}</p>}
+        <button className="w-full rounded bg-cyan-300 p-2 font-semibold text-slate-950">Connect</button>
+      </>}
+    </form>
+  </main>;
+}
+
+function Workspace({ signOut }: { signOut: () => void }) {
   const [tab, setTab] = useState<Tab>('dashboard');
   const [overview, setOverview] = useState<DashboardOverview | null>(null);
   const [targets, setTargets] = useState<Target[]>([]);
@@ -73,15 +121,7 @@ export function App() {
     void refreshAll();
   }, [refreshAll]);
 
-  useEffect(() => {
-    const es = new EventSource(api.eventStreamURL());
-    es.addEventListener('connected', () => setSseLive(true));
-    es.addEventListener('update', () => {
-      void refreshAll();
-    });
-    es.onerror = () => setSseLive(false);
-    return () => es.close();
-  }, [refreshAll]);
+  useEffect(() => watchUpdates(setSseLive, refreshAll), [refreshAll]);
 
   const runInstantScan = async (hostOverride?: string) => {
     const raw = (hostOverride || instantHost).trim();
@@ -116,7 +156,7 @@ export function App() {
       setInstantHost('');
       await refreshAll();
       showToast(
-        `Scanned ${run.hostname} (${run.protocol}) in ${run.duration_ms}ms — Agility ${run.agility_assessment?.grade || '-'}`,
+        `Scanned ${run.hostname} (${run.protocol}) in ${run.duration_ms}ms — Estimated readiness ${run.agility_assessment?.grade || '-'}`,
       );
     } catch (err) {
       showToast(`Scan failed: ${err instanceof Error ? err.message : 'unknown error'}`);
@@ -138,6 +178,7 @@ export function App() {
 
   const navItems: { id: Tab; label: string; icon: React.ReactNode; badge?: number }[] = [
     { id: 'dashboard', label: 'Overview', icon: <LayoutDashboard className="h-4 w-4" /> },
+    { id: 'services', label: 'Services & rehearsals', icon: <GitCompare className="h-4 w-4" /> },
     { id: 'targets', label: 'Endpoints', icon: <Globe className="h-4 w-4" />, badge: targets.length },
     { id: 'discovery', label: 'Discovery & Blast Radius', icon: <Radar className="h-4 w-4" /> },
     { id: 'enterprise_pki', label: 'Enterprise PKI & Guardrails', icon: <Building2 className="h-4 w-4" /> },
@@ -209,6 +250,7 @@ export function App() {
         {/* Top Instant Multi-Protocol Scan Bar */}
         <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-slate-950/90 px-4 py-3 backdrop-blur-md sm:px-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
+            <button onClick={signOut} className="text-xs text-slate-300 hover:text-white">Sign out</button>
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -317,6 +359,7 @@ export function App() {
           {tab === 'certificates' && <CertificatesPage />}
           {tab === 'drift' && <DriftPage onAckChange={refreshAll} />}
           {tab === 'ct' && <CTMonitorPage targets={targets.filter((t) => t.exposure !== 'internal')} />}
+          {tab === 'services' && <ServicesPage targets={targets} />}
           {tab === 'cbom' && <CBOMPage />}
         </main>
       </div>

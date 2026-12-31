@@ -10,6 +10,8 @@ import (
 )
 
 // ErrNotFound is returned when a requested entity does not exist.
+var ErrConflict = errors.New("revision conflict")
+var ErrLease = errors.New("worker claim expired or superseded")
 var ErrNotFound = errors.New("record not found")
 
 // CertificateFilter narrows certificate inventory queries.
@@ -38,6 +40,9 @@ type Repository interface {
 	GetMTLSProfile(ctx context.Context, id uuid.UUID) (domain.MTLSProfile, error)
 	ListMTLSProfiles(ctx context.Context) ([]domain.MTLSProfile, error)
 	DeleteMTLSProfile(ctx context.Context, id uuid.UUID) error
+
+	AppendService(ctx context.Context, v domain.Service) error
+	ListServices(ctx context.Context) ([]domain.Service, error)
 
 	// Targets
 	CreateTarget(ctx context.Context, t domain.Target) (domain.Target, error)
@@ -71,9 +76,9 @@ type Repository interface {
 	EnqueueJob(ctx context.Context, targetID uuid.UUID, jobType domain.JobType, priority int) (domain.ScanJob, error)
 	EnqueueDueScans(ctx context.Context) (int, error)
 	ClaimNextJob(ctx context.Context, workerID string, leaseDuration time.Duration) (*domain.ScanJob, error)
-	ExtendJobLease(ctx context.Context, jobID uuid.UUID, workerID string, leaseDuration time.Duration) error
-	CompleteJob(ctx context.Context, jobID uuid.UUID) error
-	FailJob(ctx context.Context, jobID uuid.UUID, errMsg string) error
+	ExtendJobLease(ctx context.Context, job domain.ScanJob, lease time.Duration) error
+	FinishJob(ctx context.Context, job domain.ScanJob, run *domain.ScanRun, entries []domain.CTLogEntry, alerts map[int64]domain.DriftEvent) error
+	FailJob(ctx context.Context, job domain.ScanJob, reason string) error
 
 	// Fleet Overview, Blast Radius & Real-Time Events
 	GetDashboardOverview(ctx context.Context) (domain.DashboardOverview, error)

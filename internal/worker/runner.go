@@ -161,8 +161,8 @@ func (r *Runner) executeJob(ctx context.Context, slot string, job *domain.ScanJo
 	defer stopHB()
 	go func() {
 		interval := r.opts.LeaseDuration / 3
-		if interval < 5*time.Second {
-			interval = 5 * time.Second
+		if interval < time.Millisecond {
+			interval = time.Millisecond
 		}
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
@@ -171,7 +171,10 @@ func (r *Runner) executeJob(ctx context.Context, slot string, job *domain.ScanJo
 			case <-hbCtx.Done():
 				return
 			case <-ticker.C:
-				_ = r.repo.ExtendJobLease(hbCtx, job.ID, slot, r.opts.LeaseDuration)
+				if err := r.repo.ExtendJobLease(hbCtx, *job, r.opts.LeaseDuration); err != nil {
+					stopHB()
+					return
+				}
 			}
 		}
 	}()
@@ -179,9 +182,9 @@ func (r *Runner) executeJob(ctx context.Context, slot string, job *domain.ScanJo
 	var execErr error
 	switch job.JobType {
 	case domain.JobTypeEndpointScan:
-		execErr = r.runEndpointScan(ctx, job.TargetID, "worker")
+		execErr = r.runEndpointScan(hbCtx, *job)
 	case domain.JobTypeCTSync:
-		execErr = r.runCTSync(ctx, job.TargetID)
+		execErr = r.runCTSync(hbCtx, *job)
 	default:
 		execErr = fmt.Errorf("unknown job type: %s", job.JobType)
 	}
@@ -189,15 +192,16 @@ func (r *Runner) executeJob(ctx context.Context, slot string, job *domain.ScanJo
 	if execErr != nil {
 		telemetry.WorkerJobsProcessed.WithLabelValues(string(job.JobType), "failed").Inc()
 		r.logger.Warn("worker job failed", "job_id", job.ID, "job_type", job.JobType, "target_id", job.TargetID, "err", execErr)
-		_ = r.repo.FailJob(context.Background(), job.ID, execErr.Error())
+		_ = r.repo.FailJob(ctx, *job, execErr.Error())
 		return
 	}
 
 	telemetry.WorkerJobsProcessed.WithLabelValues(string(job.JobType), "completed").Inc()
-	_ = r.repo.CompleteJob(context.Background(), job.ID)
+
 }
 
-func (r *Runner) runEndpointScan(ctx context.Context, targetID uuid.UUID, trigger string) error {
+func (r *Runner) runEndpointScan(ctx context.Context, job domain.ScanJob) error {
+	targetID := job.TargetID
 	target, err := r.repo.GetTarget(ctx, targetID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -223,7 +227,7 @@ func (r *Runner) runEndpointScan(ctx context.Context, targetID uuid.UUID, trigge
 		telemetry.DriftEventsTotal.WithLabelValues(string(ev.EventType), string(ev.Severity)).Inc()
 	}
 
-	if err := r.repo.SaveScanRun(ctx, run); err != nil {
+	if err := r.repo.FinishJob(ctx, job, run, nil, nil); err != nil {
 		return fmt.Errorf("persist scan run: %w", err)
 	}
 
@@ -252,16 +256,23 @@ func (r *Runner) runEndpointScan(ctx context.Context, targetID uuid.UUID, trigge
 func (r *Runner) resolveProbeContext(ctx context.Context, target domain.Target) scanner.ProbeContext {
 	pctx := scanner.ProbeContext{Exposure: target.Exposure}
 	if target.CABundleID != nil {
+		pctx.ConfigError = "Configured CA bundle unavailable"
 		if bundle, err := r.repo.GetCABundle(ctx, *target.CABundleID); err == nil {
 			if pool, _, _, err := scanner.ParseCABundlePEM(bundle.PEMBundle); err == nil {
+				pctx.ConfigError = ""
 				pctx.CustomRoots = pool
 				pctx.CABundleName = bundle.Name
 			}
 		}
 	}
+	if pctx.ConfigError != "" {
+		return pctx
+	}
 	if target.MTLSProfileID != nil {
+		pctx.ConfigError = "Configured mTLS identity unavailable"
 		if prof, err := r.repo.GetMTLSProfile(ctx, *target.MTLSProfileID); err == nil {
 			if cert, _, _, _, err := scanner.LoadMTLSClientCert(prof.CertSource, prof.KeySource); err == nil {
+				pctx.ConfigError = ""
 				pctx.ClientCert = &cert
 				pctx.MTLSProfileName = prof.Name
 			} else {
@@ -272,7 +283,8 @@ func (r *Runner) resolveProbeContext(ctx context.Context, target domain.Target) 
 	return pctx
 }
 
-func (r *Runner) runCTSync(ctx context.Context, targetID uuid.UUID) error {
+func (r *Runner) runCTSync(ctx context.Context, job domain.ScanJob) error {
+	targetID := job.TargetID
 	target, err := r.repo.GetTarget(ctx, targetID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -282,7 +294,7 @@ func (r *Runner) runCTSync(ctx context.Context, targetID uuid.UUID) error {
 	}
 	if target.Exposure == domain.ExposureInternal {
 		r.logger.Info("skipping public CT sync for internal target to prevent hostname leakage", "target", target.Hostname)
-		return nil
+		return r.repo.FinishJob(ctx, job, nil, nil, nil)
 	}
 
 	entries, err := r.ctMonitor.QueryDomain(ctx, target, 100)
@@ -290,22 +302,17 @@ func (r *Runner) runCTSync(ctx context.Context, targetID uuid.UUID) error {
 		return fmt.Errorf("CT monitor query for %s: %w", target.Hostname, err)
 	}
 
-	inserted, err := r.repo.UpsertCTLogEntries(ctx, target.ID, entries)
-	if err != nil {
-		return fmt.Errorf("persist CT log entries: %w", err)
-	}
-
-	// Emit drift events if newly discovered CT entries come from an unexpected CA.
-	if inserted > 0 && len(target.ExpectedIssuers) > 0 {
+	alerts := make(map[int64]domain.DriftEvent)
+	if len(target.ExpectedIssuers) > 0 {
 		latestRun, _ := r.repo.GetLatestScanRun(ctx, target.ID)
 		var scanID uuid.UUID
 		if latestRun != nil {
 			scanID = latestRun.ID
 		}
-		var alerts []domain.DriftEvent
+
 		for _, e := range entries {
 			if e.UnexpectedIssuer && scanID != uuid.Nil {
-				alerts = append(alerts, domain.DriftEvent{
+				alerts[e.CTEntryID] = domain.DriftEvent{
 					ID:          uuid.New(),
 					TargetID:    target.ID,
 					Hostname:    target.Hostname,
@@ -320,15 +327,12 @@ func (r *Runner) runCTSync(ctx context.Context, targetID uuid.UUID) error {
 						"common_name": e.CommonName,
 					},
 					DetectedAt: time.Now().UTC(),
-				})
-				break // Emit one summary alert per sync cycle to avoid alert storms.
+				}
 			}
 		}
-		if len(alerts) > 0 {
-			_ = r.repo.SaveDriftEvents(ctx, alerts)
-		}
 	}
-
-	r.logger.Info("CT log sync completed", "target", target.Hostname, "fetched", len(entries), "new_entries", inserted)
-	return nil
+	if entries == nil {
+		entries = []domain.CTLogEntry{}
+	}
+	return r.repo.FinishJob(ctx, job, nil, entries, alerts)
 }

@@ -275,18 +275,23 @@ type CertificateRecord struct {
 
 // SCTRecord represents a parsed RFC 6962 Signed Certificate Timestamp.
 type SCTRecord struct {
-	ID            uuid.UUID `json:"id,omitempty"`
-	ScanRunID     uuid.UUID `json:"scan_run_id,omitempty"`
-	ProbeID       uuid.UUID `json:"probe_id,omitempty"`
-	CertSHA256    string    `json:"cert_sha256"`
-	Source        string    `json:"source"`
-	Version       int       `json:"version"`
-	LogIDBase64   string    `json:"log_id_base64"`
-	LogName       string    `json:"log_name"`
-	LogOperator   string    `json:"log_operator"`
-	SCTTimestamp  time.Time `json:"sct_timestamp"`
-	SignatureAlg  string    `json:"signature_alg"`
-	RecognizedLog bool      `json:"recognized_log"`
+	Raw            []byte    `json:"-"`
+	Verified       bool      `json:"verified"`
+	LogState       string    `json:"log_state,omitempty"`
+	LogListVersion string    `json:"log_list_version,omitempty"`
+	Verification   string    `json:"verification,omitempty"`
+	ID             uuid.UUID `json:"id,omitempty"`
+	ScanRunID      uuid.UUID `json:"scan_run_id,omitempty"`
+	ProbeID        uuid.UUID `json:"probe_id,omitempty"`
+	CertSHA256     string    `json:"cert_sha256"`
+	Source         string    `json:"source"`
+	Version        int       `json:"version"`
+	LogIDBase64    string    `json:"log_id_base64"`
+	LogName        string    `json:"log_name"`
+	LogOperator    string    `json:"log_operator"`
+	SCTTimestamp   time.Time `json:"sct_timestamp"`
+	SignatureAlg   string    `json:"signature_alg"`
+	RecognizedLog  bool      `json:"recognized_log"`
 }
 
 // ChainLink summarizes one certificate in the presented or verified chain.
@@ -346,13 +351,15 @@ type GroupProbeResult struct {
 
 // MTLSDetails captures server CertificateRequest details observed during TLS/QUIC handshakes.
 type MTLSDetails struct {
-	Requested               bool     `json:"requested"`
-	Required                bool     `json:"required"`
-	Authenticated           bool     `json:"authenticated"`
-	ProfileUsed             string   `json:"profile_used,omitempty"`
-	AcceptableCAs           []string `json:"acceptable_cas,omitempty"`
-	ClientSignatureSchemes  []string `json:"client_signature_schemes,omitempty"`
-	AcceptsPQCClientSig     bool     `json:"accepts_pqc_client_sig"`
+	HTTPStatus             int      `json:"http_status,omitempty"`
+	Presented              bool     `json:"presented"`
+	Requested              bool     `json:"requested"`
+	Required               bool     `json:"required"`
+	Authenticated          bool     `json:"authenticated"`
+	ProfileUsed            string   `json:"profile_used,omitempty"`
+	AcceptableCAs          []string `json:"acceptable_cas,omitempty"`
+	ClientSignatureSchemes []string `json:"client_signature_schemes,omitempty"`
+	AcceptsPQCClientSig    bool     `json:"accepts_pqc_client_sig"`
 }
 
 // SSHDetails captures unauthenticated SSH KEXINIT cryptographic posture on port 22/custom SSH ports.
@@ -435,6 +442,7 @@ type ConfidentialityAssessment struct {
 
 // AuthenticationAssessment evaluates Server Handshake Signature & X.509/SSH Identity plane.
 type AuthenticationAssessment struct {
+	ServerSignatureSource  string                  `json:"server_signature_source"`
 	Status                 AuthenticationPQCStatus `json:"status"`
 	Score                  int                     `json:"score"`
 	QuantumResistantAuth   bool                    `json:"quantum_resistant_auth"`
@@ -459,6 +467,9 @@ type AuthenticationAssessment struct {
 
 // DualPlanePQCAssessment explicitly separates Confidentiality (HNDL) and Authentication (Identity).
 type DualPlanePQCAssessment struct {
+	Coverage        Coverage                  `json:"coverage"`
+	CTStatus        string                    `json:"ct_status"`
+	PolicyVersion   string                    `json:"policy_version"`
 	OverallPosture  OverallPQCPosture         `json:"overall_posture"`
 	OverallSummary  string                    `json:"overall_summary"`
 	Confidentiality ConfidentialityAssessment `json:"confidentiality"`
@@ -478,6 +489,8 @@ type AgilityDimension struct {
 // CryptoAgilityAssessment measures how rapidly and safely an endpoint can rotate keys,
 // CAs, and cryptographic algorithms (including PQC migration) without outages.
 type CryptoAgilityAssessment struct {
+	Basis           string             `json:"basis"`
+	Automation      string             `json:"renewal_automation"`
 	Score           int                `json:"score"` // 0-100
 	Grade           string             `json:"grade"` // A+, A, B, C, D, F
 	Summary         string             `json:"summary"`
@@ -573,41 +586,41 @@ type ScanJob struct {
 
 // DiscoveredService represents a live port found during CIDR/subnet internal discovery.
 type DiscoveredService struct {
-	IP           string   `json:"ip"`
-	Hostname     string   `json:"hostname,omitempty"`
-	Port         int      `json:"port"`
-	Protocol     Protocol `json:"protocol"`
-	LatencyMS    int      `json:"latency_ms"`
-	Registered   bool     `json:"registered"`
-	TargetID     string   `json:"target_id,omitempty"`
+	IP         string   `json:"ip"`
+	Hostname   string   `json:"hostname,omitempty"`
+	Port       int      `json:"port"`
+	Protocol   Protocol `json:"protocol"`
+	LatencyMS  int      `json:"latency_ms"`
+	Registered bool     `json:"registered"`
+	TargetID   string   `json:"target_id,omitempty"`
 }
 
 // BlastRadiusGroup quantifies how many endpoints, teams, and critical assets depend on one CA or owner.
 type BlastRadiusGroup struct {
-	Key              string   `json:"key"`
-	TotalTargets     int      `json:"total_targets"`
-	CriticalTargets  int      `json:"critical_targets"`
-	InternalTargets  int      `json:"internal_targets"`
-	PublicTargets    int      `json:"public_targets"`
-	AvgAgilityScore  float64  `json:"avg_agility_score"`
-	AvgConfPQCScore  float64  `json:"avg_conf_pqc_score"`
-	OwnerTeams       []string `json:"owner_teams"`
-	Environments     []string `json:"environments"`
-	Protocols        []string `json:"protocols"`
-	SampleHostnames  []string `json:"sample_hostnames"`
+	Key             string   `json:"key"`
+	TotalTargets    int      `json:"total_targets"`
+	CriticalTargets int      `json:"critical_targets"`
+	InternalTargets int      `json:"internal_targets"`
+	PublicTargets   int      `json:"public_targets"`
+	AvgAgilityScore float64  `json:"avg_agility_score"`
+	AvgConfPQCScore float64  `json:"avg_conf_pqc_score"`
+	OwnerTeams      []string `json:"owner_teams"`
+	Environments    []string `json:"environments"`
+	Protocols       []string `json:"protocols"`
+	SampleHostnames []string `json:"sample_hostnames"`
 }
 
 // BlastRadiusReport aggregates CA, Owner Team, Environment, and Protocol dependency blast radius.
 type BlastRadiusReport struct {
-	GeneratedAt     time.Time          `json:"generated_at"`
-	TotalEndpoints  int                `json:"total_endpoints"`
-	InternalCount   int                `json:"internal_count"`
-	PublicCount     int                `json:"public_count"`
-	UnownedCount    int                `json:"unowned_count"`
-	ByIssuerCA      []BlastRadiusGroup `json:"by_issuer_ca"`
-	ByOwnerTeam     []BlastRadiusGroup `json:"by_owner_team"`
-	ByEnvironment   []BlastRadiusGroup `json:"by_environment"`
-	ByProtocol      []BlastRadiusGroup `json:"by_protocol"`
+	GeneratedAt    time.Time          `json:"generated_at"`
+	TotalEndpoints int                `json:"total_endpoints"`
+	InternalCount  int                `json:"internal_count"`
+	PublicCount    int                `json:"public_count"`
+	UnownedCount   int                `json:"unowned_count"`
+	ByIssuerCA     []BlastRadiusGroup `json:"by_issuer_ca"`
+	ByOwnerTeam    []BlastRadiusGroup `json:"by_owner_team"`
+	ByEnvironment  []BlastRadiusGroup `json:"by_environment"`
+	ByProtocol     []BlastRadiusGroup `json:"by_protocol"`
 }
 
 // DashboardOverview summarizes fleet-wide cryptographic, agility, and PQC posture.

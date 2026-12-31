@@ -60,12 +60,20 @@ func NewPostgresStore(ctx context.Context, dbURL string, minConns, maxConns int3
 }
 
 func (s *PostgresStore) Migrate(ctx context.Context) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(7790400351)"); err != nil {
+		return err
+	}
 	for idx, sqlStmt := range migrations.All() {
-		if _, err := s.pool.Exec(ctx, sqlStmt); err != nil {
+		if _, err := tx.Exec(ctx, sqlStmt); err != nil {
 			return fmt.Errorf("apply postgres migration #%d: %w", idx+1, err)
 		}
 	}
-	return nil
+	return tx.Commit(ctx)
 }
 
 func (s *PostgresStore) Ping(ctx context.Context) error {
@@ -380,18 +388,18 @@ func (s *PostgresStore) UpdateTarget(ctx context.Context, t domain.Target) (doma
 			sample_count = $15,
 			scan_interval_seconds = $16,
 			enabled = $17,
-			updated_at = NOW()
-		WHERE id = $1
+ updated_at = GREATEST(clock_timestamp(),updated_at+interval '1 microsecond')
+ WHERE id=$1 AND updated_at=$18
 		RETURNING `+targetCols,
 		t.ID, string(t.Exposure), string(t.Protocol), t.CABundleID, t.MTLSProfileID,
 		strings.TrimSpace(t.OwnerTeam), strings.TrimSpace(t.Environment), string(t.Criticality),
 		t.Tags, t.ExpectedIssuers,
 		t.EnableTCP, t.EnableQUIC, t.EnableCT, string(t.ProbeDepth), t.SampleCount,
-		t.ScanIntervalSeconds, t.Enabled,
+		t.ScanIntervalSeconds, t.Enabled, t.UpdatedAt,
 	)
 	updated, err := scanTargetRow(row)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return domain.Target{}, ErrNotFound
+		return domain.Target{}, ErrConflict
 	}
 	return updated, err
 }
@@ -462,6 +470,12 @@ func (s *PostgresStore) SaveScanRun(ctx context.Context, run *domain.ScanRun) er
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err = saveScanTx(ctx, tx, run); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+func saveScanTx(ctx context.Context, tx pgx.Tx, run *domain.ScanRun) error {
 	for _, cert := range run.Certificates {
 		if err := upsertCertificateTx(ctx, tx, cert); err != nil {
 			return fmt.Errorf("upsert cert %s: %w", cert.CertSHA256, err)
@@ -594,15 +608,14 @@ func (s *PostgresStore) SaveScanRun(ctx context.Context, run *domain.ScanRun) er
 	_, err = tx.Exec(ctx, `
 		UPDATE targets
 		SET last_scan_at = NOW(),
-		    next_scan_at = NOW() + make_interval(secs => scan_interval_seconds),
-		    updated_at = NOW()
+		    next_scan_at = NOW() + make_interval(secs => scan_interval_seconds)
 		WHERE id = $1
 	`, run.TargetID)
 	if err != nil {
 		return fmt.Errorf("update target scan timestamps: %w", err)
 	}
 
-	return tx.Commit(ctx)
+	return nil
 }
 
 func upsertCertificateTx(ctx context.Context, tx pgx.Tx, c domain.CertificateRecord) error {
@@ -1133,6 +1146,13 @@ func (s *PostgresStore) UpsertCTLogEntries(ctx context.Context, targetID uuid.UU
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	n, err := saveCTTx(ctx, tx, targetID, entries, nil)
+	if err != nil {
+		return 0, err
+	}
+	return n, tx.Commit(ctx)
+}
+func saveCTTx(ctx context.Context, tx pgx.Tx, targetID uuid.UUID, entries []domain.CTLogEntry, alerts map[int64]domain.DriftEvent) (int, error) {
 	inserted := 0
 	for _, e := range entries {
 		if e.ID == uuid.Nil {
@@ -1153,14 +1173,18 @@ func (s *PostgresStore) UpsertCTLogEntries(ctx context.Context, targetID uuid.UU
 		if err != nil {
 			return 0, err
 		}
-		inserted += int(ct.RowsAffected())
+		if ct.RowsAffected() == 1 {
+			inserted++
+			if alert, ok := alerts[e.CTEntryID]; ok {
+				if err := insertDriftEventTx(ctx, tx, alert); err != nil {
+					return 0, err
+				}
+			}
+		}
 	}
 
-	_, err = tx.Exec(ctx, `UPDATE targets SET last_ct_sync_at = NOW(), updated_at = NOW() WHERE id = $1`, targetID)
+	_, err := tx.Exec(ctx, `UPDATE targets SET last_ct_sync_at = NOW() WHERE id = $1`, targetID)
 	if err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(ctx); err != nil {
 		return 0, err
 	}
 	return inserted, nil
@@ -1294,41 +1318,56 @@ func (s *PostgresStore) ClaimNextJob(ctx context.Context, workerID string, lease
 	return &job, nil
 }
 
-func (s *PostgresStore) ExtendJobLease(ctx context.Context, jobID uuid.UUID, workerID string, leaseDuration time.Duration) error {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE scan_jobs
-		SET locked_until = $3, updated_at = NOW()
-		WHERE id = $1 AND locked_by = $2 AND status = 'running'
-	`, jobID, workerID, time.Now().UTC().Add(leaseDuration))
+// The attempt number fences a previous process even when a pod reuses its worker ID.
+const claimPredicate = ` WHERE id=$1 AND locked_by=$2 AND attempts=$3 AND status='running' AND locked_until>clock_timestamp() AND target_id=$4 AND job_type=$5`
+
+func claimArgs(j domain.ScanJob) []any {
+	return []any{j.ID, j.LockedBy, j.Attempts, j.TargetID, string(j.JobType)}
+}
+func (s *PostgresStore) ExtendJobLease(ctx context.Context, j domain.ScanJob, lease time.Duration) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE scan_jobs SET locked_until=clock_timestamp()+$6 * interval '1 second',updated_at=NOW()`+claimPredicate, append(claimArgs(j), lease.Seconds())...)
+	if err == nil && tag.RowsAffected() != 1 {
+		return ErrLease
+	}
+	return err
+}
+func (s *PostgresStore) FailJob(ctx context.Context, j domain.ScanJob, reason string) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE scan_jobs SET status=CASE WHEN attempts>=max_attempts THEN 'failed' ELSE 'pending' END,
+ run_after=NOW()+make_interval(secs=>attempts*30),locked_by='',locked_until=NULL,last_error=$6,updated_at=NOW()`+claimPredicate, append(claimArgs(j), reason)...)
+	if err == nil && tag.RowsAffected() != 1 {
+		return ErrLease
+	}
 	return err
 }
 
-func (s *PostgresStore) CompleteJob(ctx context.Context, jobID uuid.UUID) error {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE scan_jobs
-		SET status = 'completed', locked_until = NULL, updated_at = NOW()
-		WHERE id = $1
-	`, jobID)
-	return err
+// A crash cannot expose findings or PostgreSQL NOTIFY without also completing the job.
+func (s *PostgresStore) FinishJob(ctx context.Context, j domain.ScanJob, run *domain.ScanRun, entries []domain.CTLogEntry, alerts map[int64]domain.DriftEvent) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `UPDATE scan_jobs SET status='completed',locked_until=NULL,updated_at=NOW()`+claimPredicate, claimArgs(j)...)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrLease
+	}
+	if run != nil {
+		if j.TargetID != run.TargetID || j.JobType != domain.JobTypeEndpointScan {
+			return ErrConflict
+		}
+		if err = saveScanTx(ctx, tx, run); err != nil {
+			return err
+		}
+	} else if j.JobType == domain.JobTypeCTSync && entries != nil {
+		if _, err = saveCTTx(ctx, tx, j.TargetID, entries, alerts); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
-
-func (s *PostgresStore) FailJob(ctx context.Context, jobID uuid.UUID, errMsg string) error {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE scan_jobs
-		SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
-		    run_after = CASE WHEN attempts >= max_attempts THEN run_after ELSE NOW() + make_interval(secs => (attempts * 30)) END,
-		    locked_by = '',
-		    locked_until = NULL,
-		    last_error = $2,
-		    updated_at = NOW()
-		WHERE id = $1
-	`, jobID, errMsg)
-	return err
-}
-
-// ---------------------------------------------------------------------------
-// Fleet Dashboard Overview & Blast Radius
-// ---------------------------------------------------------------------------
 
 func (s *PostgresStore) GetDashboardOverview(ctx context.Context) (domain.DashboardOverview, error) {
 	ov := domain.DashboardOverview{
