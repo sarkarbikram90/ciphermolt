@@ -11,31 +11,36 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/sarkarbikram90/keypath-discovery/internal/domain"
+	"github.com/sarkarbikram90/keypath-discovery/internal/scanner"
 )
 
 // MemoryStore is a thread-safe in-memory implementation of Repository for unit/HTTP tests
 // and zero-dependency local previews. Production deployments use PostgresStore.
 type MemoryStore struct {
-	mu          sync.RWMutex
-	targets     map[uuid.UUID]domain.Target
-	certs       map[string]domain.CertificateRecord
-	scans       map[uuid.UUID]*domain.ScanRun
-	drift       map[uuid.UUID]domain.DriftEvent
-	ctEntries   map[uuid.UUID]map[int64]domain.CTLogEntry
-	jobs        map[uuid.UUID]domain.ScanJob
-	subscribers map[chan string]struct{}
+	mu           sync.RWMutex
+	caBundles    map[uuid.UUID]domain.CABundle
+	mtlsProfiles map[uuid.UUID]domain.MTLSProfile
+	targets      map[uuid.UUID]domain.Target
+	certs        map[string]domain.CertificateRecord
+	scans        map[uuid.UUID]*domain.ScanRun
+	drift        map[uuid.UUID]domain.DriftEvent
+	ctEntries    map[uuid.UUID]map[int64]domain.CTLogEntry
+	jobs         map[uuid.UUID]domain.ScanJob
+	subscribers  map[chan string]struct{}
 }
 
 // NewMemoryStore initializes an empty MemoryStore.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		targets:     make(map[uuid.UUID]domain.Target),
-		certs:       make(map[string]domain.CertificateRecord),
-		scans:       make(map[uuid.UUID]*domain.ScanRun),
-		drift:       make(map[uuid.UUID]domain.DriftEvent),
-		ctEntries:   make(map[uuid.UUID]map[int64]domain.CTLogEntry),
-		jobs:        make(map[uuid.UUID]domain.ScanJob),
-		subscribers: make(map[chan string]struct{}),
+		caBundles:    make(map[uuid.UUID]domain.CABundle),
+		mtlsProfiles: make(map[uuid.UUID]domain.MTLSProfile),
+		targets:      make(map[uuid.UUID]domain.Target),
+		certs:        make(map[string]domain.CertificateRecord),
+		scans:        make(map[uuid.UUID]*domain.ScanRun),
+		drift:        make(map[uuid.UUID]domain.DriftEvent),
+		ctEntries:    make(map[uuid.UUID]map[int64]domain.CTLogEntry),
+		jobs:         make(map[uuid.UUID]domain.ScanJob),
+		subscribers:  make(map[chan string]struct{}),
 	}
 }
 
@@ -57,37 +62,143 @@ func (m *MemoryStore) broadcast(payload map[string]any) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Enterprise CA Bundles & mTLS Profiles
+// ---------------------------------------------------------------------------
+
+func (m *MemoryStore) CreateCABundle(_ context.Context, b domain.CABundle) (domain.CABundle, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	name := strings.TrimSpace(b.Name)
+	for _, existing := range m.caBundles {
+		if strings.EqualFold(existing.Name, name) {
+			return domain.CABundle{}, fmt.Errorf("CA bundle %q already exists", name)
+		}
+	}
+	if b.ID == uuid.Nil {
+		b.ID = uuid.New()
+	}
+	now := time.Now().UTC()
+	b.Name = name
+	b.CreatedAt = now
+	b.UpdatedAt = now
+	m.caBundles[b.ID] = b
+	return b, nil
+}
+
+func (m *MemoryStore) GetCABundle(_ context.Context, id uuid.UUID) (domain.CABundle, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	b, ok := m.caBundles[id]
+	if !ok {
+		return domain.CABundle{}, ErrNotFound
+	}
+	return b, nil
+}
+
+func (m *MemoryStore) ListCABundles(_ context.Context) ([]domain.CABundle, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]domain.CABundle, 0, len(m.caBundles))
+	for _, b := range m.caBundles {
+		b.PEMBundle = "" // Omit raw PEM from list views
+		out = append(out, b)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+func (m *MemoryStore) DeleteCABundle(_ context.Context, id uuid.UUID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.caBundles[id]; !ok {
+		return ErrNotFound
+	}
+	delete(m.caBundles, id)
+	for tid, t := range m.targets {
+		if t.CABundleID != nil && *t.CABundleID == id {
+			t.CABundleID = nil
+			m.targets[tid] = t
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) CreateMTLSProfile(_ context.Context, p domain.MTLSProfile) (domain.MTLSProfile, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	name := strings.TrimSpace(p.Name)
+	for _, existing := range m.mtlsProfiles {
+		if strings.EqualFold(existing.Name, name) {
+			return domain.MTLSProfile{}, fmt.Errorf("mTLS profile %q already exists", name)
+		}
+	}
+	if p.ID == uuid.Nil {
+		p.ID = uuid.New()
+	}
+	now := time.Now().UTC()
+	p.Name = name
+	p.KeySourceID = scanner.RedactSource(p.KeySource)
+	p.CreatedAt = now
+	p.UpdatedAt = now
+	m.mtlsProfiles[p.ID] = p
+	return p, nil
+}
+
+func (m *MemoryStore) GetMTLSProfile(_ context.Context, id uuid.UUID) (domain.MTLSProfile, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	p, ok := m.mtlsProfiles[id]
+	if !ok {
+		return domain.MTLSProfile{}, ErrNotFound
+	}
+	return p, nil
+}
+
+func (m *MemoryStore) ListMTLSProfiles(_ context.Context) ([]domain.MTLSProfile, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]domain.MTLSProfile, 0, len(m.mtlsProfiles))
+	for _, p := range m.mtlsProfiles {
+		p.KeySourceID = scanner.RedactSource(p.KeySource)
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+func (m *MemoryStore) DeleteMTLSProfile(_ context.Context, id uuid.UUID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.mtlsProfiles[id]; !ok {
+		return ErrNotFound
+	}
+	delete(m.mtlsProfiles, id)
+	for tid, t := range m.targets {
+		if t.MTLSProfileID != nil && *t.MTLSProfileID == id {
+			t.MTLSProfileID = nil
+			m.targets[tid] = t
+		}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Targets
+// ---------------------------------------------------------------------------
+
 func (m *MemoryStore) CreateTarget(_ context.Context, t domain.Target) (domain.Target, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	t.Hostname = strings.ToLower(strings.TrimSpace(t.Hostname))
 	t.SNI = strings.ToLower(strings.TrimSpace(t.SNI))
-	if t.Port <= 0 {
-		t.Port = 443
-	}
+	normalizeTargetDefaults(&t)
+
 	for _, existing := range m.targets {
 		if existing.Hostname == t.Hostname && existing.Port == t.Port && existing.SNI == t.SNI {
 			return domain.Target{}, fmt.Errorf("target %s:%d already exists", t.Hostname, t.Port)
 		}
-	}
-	if t.ID == uuid.Nil {
-		t.ID = uuid.New()
-	}
-	if t.ProbeDepth == "" {
-		t.ProbeDepth = domain.ProbeDepthStandard
-	}
-	if t.SampleCount <= 0 {
-		t.SampleCount = 1
-	}
-	if t.ScanIntervalSeconds < 60 {
-		t.ScanIntervalSeconds = 3600
-	}
-	if t.Tags == nil {
-		t.Tags = []string{}
-	}
-	if t.ExpectedIssuers == nil {
-		t.ExpectedIssuers = []string{}
 	}
 	now := time.Now().UTC()
 	t.CreatedAt = now
@@ -143,6 +254,14 @@ func (m *MemoryStore) UpdateTarget(_ context.Context, t domain.Target) (domain.T
 	if !ok {
 		return domain.Target{}, ErrNotFound
 	}
+	normalizeTargetDefaults(&t)
+	existing.Exposure = t.Exposure
+	existing.Protocol = t.Protocol
+	existing.CABundleID = t.CABundleID
+	existing.MTLSProfileID = t.MTLSProfileID
+	existing.OwnerTeam = t.OwnerTeam
+	existing.Environment = t.Environment
+	existing.Criticality = t.Criticality
 	existing.Tags = t.Tags
 	existing.ExpectedIssuers = t.ExpectedIssuers
 	existing.EnableTCP = t.EnableTCP
@@ -217,6 +336,8 @@ func (m *MemoryStore) latestSummaryLocked(targetID uuid.UUID) *domain.ScanSummar
 		ConfPQCScore:        best.PQCAssessment.Confidentiality.Score,
 		AuthPQCStatus:       best.PQCAssessment.Authentication.Status,
 		AuthPQCScore:        best.PQCAssessment.Authentication.Score,
+		AgilityScore:        best.AgilityAssessment.Score,
+		AgilityGrade:        best.AgilityAssessment.Grade,
 		OverallPQCPosture:   best.PQCAssessment.OverallPosture,
 		ObservedIssuers:     best.ObservedIssuers,
 		PrimaryKEX:          primaryKEX,
@@ -265,6 +386,7 @@ func (m *MemoryStore) SaveScanRun(_ context.Context, run *domain.ScanRun) error 
 		"target_id":           run.TargetID,
 		"status":              run.Status,
 		"overall_pqc_posture": run.PQCAssessment.OverallPosture,
+		"agility_score":       run.AgilityAssessment.Score,
 		"timestamp":           time.Now().UTC(),
 	})
 	return nil
@@ -627,7 +749,7 @@ func (m *MemoryStore) FailJob(_ context.Context, jobID uuid.UUID, errMsg string)
 	return nil
 }
 
-func (m *MemoryStore) GetDashboardOverview(ctx context.Context) (domain.DashboardOverview, error) {
+func (m *MemoryStore) GetDashboardOverview(_ context.Context) (domain.DashboardOverview, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
@@ -638,7 +760,21 @@ func (m *MemoryStore) GetDashboardOverview(ctx context.Context) (domain.Dashboar
 		AuthenticationBreakdown:  map[string]int{},
 		IssuerDistribution:       map[string]int{},
 		KeyAlgorithmDistribution: map[string]int{},
+		ProtocolDistribution:     map[string]int{},
 		RecentDriftEvents:        []domain.DriftEvent{},
+	}
+
+	for _, t := range m.targets {
+		if t.Exposure == domain.ExposureInternal {
+			ov.InternalTargets++
+		} else {
+			ov.PublicTargets++
+		}
+		proto := string(t.Protocol)
+		if proto == "" {
+			proto = "tls"
+		}
+		ov.ProtocolDistribution[proto]++
 	}
 
 	now := time.Now().UTC()
@@ -668,7 +804,7 @@ func (m *MemoryStore) GetDashboardOverview(ctx context.Context) (domain.Dashboar
 		}
 	}
 
-	var latestCount, confSum, authSum int
+	var latestCount, confSum, authSum, agSum int
 	for tid := range m.targets {
 		sum := m.latestSummaryLocked(tid)
 		if sum == nil {
@@ -677,6 +813,7 @@ func (m *MemoryStore) GetDashboardOverview(ctx context.Context) (domain.Dashboar
 		latestCount++
 		confSum += sum.ConfPQCScore
 		authSum += sum.AuthPQCScore
+		agSum += sum.AgilityScore
 		if sum.QUICReachable {
 			ov.QUICEnabledTargets++
 		}
@@ -699,6 +836,7 @@ func (m *MemoryStore) GetDashboardOverview(ctx context.Context) (domain.Dashboar
 	if latestCount > 0 {
 		ov.AvgConfidentialityPQCScore = float64(confSum) / float64(latestCount)
 		ov.AvgAuthenticationPQCScore = float64(authSum) / float64(latestCount)
+		ov.AvgCryptoAgilityScore = float64(agSum) / float64(latestCount)
 	}
 
 	for _, ev := range m.drift {
@@ -715,6 +853,14 @@ func (m *MemoryStore) GetDashboardOverview(ctx context.Context) (domain.Dashboar
 	}
 
 	return ov, nil
+}
+
+func (m *MemoryStore) GetBlastRadiusReport(ctx context.Context) (domain.BlastRadiusReport, error) {
+	targets, err := m.ListTargets(ctx)
+	if err != nil {
+		return domain.BlastRadiusReport{}, err
+	}
+	return ComputeBlastRadiusReport(targets), nil
 }
 
 func (m *MemoryStore) SubscribeEvents(ctx context.Context) (<-chan string, error) {

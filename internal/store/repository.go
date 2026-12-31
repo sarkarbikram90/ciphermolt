@@ -22,12 +22,22 @@ type CertificateFilter struct {
 	Limit        int
 }
 
-// Repository defines the persistence, distributed queue, and pub/sub contract
-// implemented by PostgreSQL (production) and MemoryStore (tests/local preview).
+// Repository defines the persistence, distributed queue, Enterprise PKI, and pub/sub contract.
 type Repository interface {
 	Migrate(ctx context.Context) error
 	Ping(ctx context.Context) error
 	Close()
+
+	// Enterprise Private PKI CA Bundles & Zero-Secret mTLS Profiles
+	CreateCABundle(ctx context.Context, b domain.CABundle) (domain.CABundle, error)
+	GetCABundle(ctx context.Context, id uuid.UUID) (domain.CABundle, error)
+	ListCABundles(ctx context.Context) ([]domain.CABundle, error)
+	DeleteCABundle(ctx context.Context, id uuid.UUID) error
+
+	CreateMTLSProfile(ctx context.Context, p domain.MTLSProfile) (domain.MTLSProfile, error)
+	GetMTLSProfile(ctx context.Context, id uuid.UUID) (domain.MTLSProfile, error)
+	ListMTLSProfiles(ctx context.Context) ([]domain.MTLSProfile, error)
+	DeleteMTLSProfile(ctx context.Context, id uuid.UUID) error
 
 	// Targets
 	CreateTarget(ctx context.Context, t domain.Target) (domain.Target, error)
@@ -65,7 +75,8 @@ type Repository interface {
 	CompleteJob(ctx context.Context, jobID uuid.UUID) error
 	FailJob(ctx context.Context, jobID uuid.UUID, errMsg string) error
 
-	// Fleet Overview & Real-Time Events
+	// Fleet Overview, Blast Radius & Real-Time Events
 	GetDashboardOverview(ctx context.Context) (domain.DashboardOverview, error)
+	GetBlastRadiusReport(ctx context.Context) (domain.BlastRadiusReport, error)
 	SubscribeEvents(ctx context.Context) (<-chan string, error)
 }

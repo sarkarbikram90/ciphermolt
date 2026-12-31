@@ -13,8 +13,7 @@ import (
 	"github.com/sarkarbikram90/keypath-discovery/internal/domain"
 )
 
-// ProbeQUICHTTP3 performs a real QUIC / HTTP/3 (TLS 1.3 over UDP) handshake using quic-go
-// with Go's native hybrid post-quantum CurvePreferences (X25519MLKEM768, etc.).
+// ProbeQUICHTTP3 performs a QUIC / HTTP/3 handshake using default system roots.
 func ProbeQUICHTTP3(
 	ctx context.Context,
 	scanRunID, targetID uuid.UUID,
@@ -23,6 +22,22 @@ func ProbeQUICHTTP3(
 	sni string,
 	profile string,
 	curves []tls.CurveID,
+	timeout time.Duration,
+) domain.TransportProbe {
+	return ProbeQUICHTTP3WithContext(ctx, scanRunID, targetID, ip, port, sni, profile, curves, ProbeContext{}, timeout)
+}
+
+// ProbeQUICHTTP3WithContext performs a real QUIC / HTTP/3 (TLS 1.3 over UDP) handshake
+// supporting Enterprise Private PKI CA trust and mTLS client authentication.
+func ProbeQUICHTTP3WithContext(
+	ctx context.Context,
+	scanRunID, targetID uuid.UUID,
+	ip string,
+	port int,
+	sni string,
+	profile string,
+	curves []tls.CurveID,
+	pctx ProbeContext,
 	timeout time.Duration,
 ) domain.TransportProbe {
 	now := time.Now().UTC()
@@ -42,13 +57,15 @@ func ProbeQUICHTTP3(
 		curves = DefaultBrowserCurvePreferences
 	}
 
+	mtlsObs := newMTLSObserver(pctx)
 	addr := net.JoinHostPort(ip, strconv.Itoa(port))
 	tlsConf := &tls.Config{
-		ServerName:         sni,
-		InsecureSkipVerify: true, // Always capture peer certs; verify explicitly in AnalyzeChain.
-		MinVersion:         tls.VersionTLS13,
-		NextProtos:         []string{"h3", "h3-29"},
-		CurvePreferences:   curves,
+		ServerName:           sni,
+		InsecureSkipVerify:   true,
+		MinVersion:           tls.VersionTLS13,
+		NextProtos:           []string{"h3", "h3-29"},
+		CurvePreferences:     curves,
+		GetClientCertificate: mtlsObs.GetClientCertificate,
 	}
 
 	quicConf := &quic.Config{
@@ -64,6 +81,13 @@ func ProbeQUICHTTP3(
 	elapsed := time.Since(start)
 	probe.HandshakeMS = int(elapsed.Milliseconds())
 
+	if mtlsInfo := mtlsObs.Snapshot(err); mtlsInfo != nil {
+		probe.MTLSRequested = mtlsInfo.Requested
+		probe.MTLSRequired = mtlsInfo.Required
+		probe.MTLSAuthenticated = mtlsInfo.Authenticated
+		probe.MTLSDetails = mtlsInfo
+	}
+
 	if err != nil {
 		probe.Reachable = false
 		probe.ErrorMessage = err.Error()
@@ -74,7 +98,7 @@ func ProbeQUICHTTP3(
 	}()
 
 	qState := conn.ConnectionState()
-	populateProbeFromTLSState(&probe, qState.TLS, sni, now)
+	populateProbeFromTLSStateWithContext(&probe, qState.TLS, sni, pctx, now)
 	return probe
 }
 
@@ -84,6 +108,7 @@ func ProbeQUICGroupMatrix(
 	ip string,
 	port int,
 	sni string,
+	pctx ProbeContext,
 	timeout time.Duration,
 	deep bool,
 ) []domain.GroupProbeResult {
@@ -123,6 +148,9 @@ func ProbeQUICGroupMatrix(
 				MinVersion:         tls.VersionTLS13,
 				NextProtos:         []string{"h3", "h3-29"},
 				CurvePreferences:   []tls.CurveID{cid},
+			}
+			if pctx.ClientCert != nil {
+				tlsConf.Certificates = []tls.Certificate{*pctx.ClientCert}
 			}
 			quicConf := &quic.Config{
 				HandshakeIdleTimeout: timeout,

@@ -49,6 +49,8 @@ export const DashboardPage: React.FC<Props> = ({
 
   const ov = overview || {
     total_targets: 0,
+    internal_targets: 0,
+    public_targets: 0,
     total_certificates: 0,
     total_scans_24h: 0,
     unacknowledged_drift_events: 0,
@@ -60,11 +62,13 @@ export const DashboardPage: React.FC<Props> = ({
     ct_non_compliant_count: 0,
     avg_confidentiality_pqc_score: 0,
     avg_authentication_pqc_score: 0,
+    avg_crypto_agility_score: 0,
     posture_breakdown: {},
     confidentiality_breakdown: {},
     authentication_breakdown: {},
     issuer_distribution: {},
     key_algorithm_distribution: {},
+    protocol_distribution: {},
     recent_drift_events: [],
   };
 
@@ -119,15 +123,15 @@ export const DashboardPage: React.FC<Props> = ({
           icon={<Globe className="h-5 w-5 text-cyan-400" />}
           label="Monitored Endpoints"
           value={ov.total_targets}
-          sub={`${ov.total_scans_24h} scans in last 24h`}
+          sub={`${ov.internal_targets} internal · ${ov.public_targets} public · ${ov.total_scans_24h} scans/24h`}
           onClick={() => onNavigate('targets')}
         />
         <KPICard
           icon={<Radio className="h-5 w-5 text-emerald-400" />}
-          label="Hybrid PQC & QUIC/H3"
-          value={`${ov.hybrid_pqc_capable_targets} / ${ov.quic_enabled_targets}`}
-          sub="HNDL-protected / QUIC-enabled"
-          onClick={() => onNavigate('targets')}
+          label="Hybrid PQC & Agility"
+          value={`${ov.hybrid_pqc_capable_targets} · ${Math.round(ov.avg_crypto_agility_score)}/100`}
+          sub={`${ov.quic_enabled_targets} QUIC/H3 · Avg Crypto-Agility`}
+          onClick={() => onNavigate('discovery')}
         />
         <KPICard
           icon={<KeyRound className="h-5 w-5 text-violet-400" />}

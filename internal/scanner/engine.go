@@ -2,24 +2,30 @@ package scanner
 
 import (
 	"context"
+	"crypto/x509"
 	"fmt"
 	"net"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/sarkarbikram90/keypath-discovery/internal/domain"
+	"github.com/sarkarbikram90/keypath-discovery/internal/security"
 )
 
-// EngineOptions controls timeouts and concurrency of the dual-transport scanner engine.
+// EngineOptions controls timeouts, concurrency, default Enterprise CA trust, and SSRF guardrails.
 type EngineOptions struct {
-	ProbeTimeout    time.Duration
-	MaxIPsPerTarget int
+	ProbeTimeout       time.Duration
+	MaxIPsPerTarget    int
+	NetworkPolicy      *security.NetworkPolicy
+	DefaultCustomRoots *x509.CertPool
+	DefaultCAName      string
 }
 
-// Engine orchestrates DNS resolution, dual-transport TCP TLS + QUIC/HTTP/3 probing,
-// active PQC group matrices, X.509/chain/SCT parsing, multi-issuer detection, and dual-plane PQC scoring.
+// Engine orchestrates DNS resolution, SSRF/CIDR guardrail enforcement, dual-transport TCP TLS + QUIC/HTTP/3,
+// STARTTLS (PostgreSQL/SMTP/LDAP/MySQL), SSH KEXINIT, X.509/chain/SCT parsing, Dual-Plane PQC, and Crypto-Agility scoring.
 type Engine struct {
 	opts EngineOptions
 }
@@ -32,22 +38,58 @@ func NewEngine(opts EngineOptions) *Engine {
 	if opts.MaxIPsPerTarget <= 0 {
 		opts.MaxIPsPerTarget = 4
 	}
+	if opts.NetworkPolicy == nil {
+		opts.NetworkPolicy = security.DefaultEnterprisePolicy()
+	}
 	return &Engine{opts: opts}
 }
 
-// ScanTarget executes a complete multi-IP, dual-transport (TCP TLS + QUIC/HTTP/3) cryptographic scan.
+// Policy returns the active network guardrail policy.
+func (e *Engine) Policy() *security.NetworkPolicy {
+	return e.opts.NetworkPolicy
+}
+
+// ScanTarget executes a scan using default Enterprise CA context (if configured on the engine).
 func (e *Engine) ScanTarget(
 	ctx context.Context,
 	target domain.Target,
 	triggerSource string,
 	previousRun *domain.ScanRun,
 ) *domain.ScanRun {
+	return e.ScanTargetWithContext(ctx, target, triggerSource, previousRun, ProbeContext{})
+}
+
+// ScanTargetWithContext executes a full scan with optional per-target Enterprise CA bundle and mTLS identity.
+func (e *Engine) ScanTargetWithContext(
+	ctx context.Context,
+	target domain.Target,
+	triggerSource string,
+	previousRun *domain.ScanRun,
+	pctx ProbeContext,
+) *domain.ScanRun {
 	start := time.Now().UTC()
+	if target.Exposure == "" {
+		target.Exposure = domain.ExposurePublic
+	}
+	if target.Protocol == "" {
+		target.Protocol = domain.ProtocolTLS
+	}
+	if target.Port <= 0 {
+		target.Port = defaultPortForProtocol(target.Protocol)
+	}
+	pctx.Exposure = target.Exposure
+	if pctx.CustomRoots == nil && e.opts.DefaultCustomRoots != nil {
+		pctx.CustomRoots = e.opts.DefaultCustomRoots
+		pctx.CABundleName = e.opts.DefaultCAName
+	}
+
 	run := &domain.ScanRun{
 		ID:              uuid.New(),
 		TargetID:        target.ID,
 		Hostname:        target.Hostname,
 		Port:            target.Port,
+		Exposure:        target.Exposure,
+		Protocol:        target.Protocol,
 		TriggerSource:   triggerSource,
 		Status:          "completed",
 		StartedAt:       start,
@@ -58,111 +100,31 @@ func (e *Engine) ScanTarget(
 		DriftEvents:     []domain.DriftEvent{},
 	}
 
-	if target.Port <= 0 {
-		target.Port = 443
-		run.Port = 443
-	}
 	sni := target.EffectiveSNI()
 
-	// 1. Resolve DNS records (prefer IPv4 first for broad Windows/NAT QUIC compatibility, then IPv6).
-	ips, err := e.resolveIPs(ctx, target.Hostname)
-	if err != nil || len(ips) == 0 {
-		completed := time.Now().UTC()
-		run.Status = "failed"
-		run.CompletedAt = &completed
-		run.DurationMS = int(completed.Sub(start).Milliseconds())
-		if err != nil {
-			run.ErrorMessage = fmt.Sprintf("DNS resolution failed: %v", err)
-		} else {
-			run.ErrorMessage = "DNS resolution returned no IP addresses"
-		}
-		run.PQCAssessment = AssessDualPlanePQC(nil, nil, completed)
-		return run
+	// 1. Resolve DNS records and enforce SSRF / Cloud Metadata / CIDR allowlist BEFORE any dial!
+	rawIPs, err := e.resolveIPs(ctx, target.Hostname)
+	if err != nil || len(rawIPs) == 0 {
+		return e.failRun(run, target, start, fmt.Sprintf("DNS resolution failed: %v", err))
+	}
+
+	ips, rejected := e.opts.NetworkPolicy.FilterIPs(rawIPs)
+	if len(ips) == 0 {
+		return e.failRun(run, target, start, fmt.Sprintf("blocked by network guardrail: %s", strings.Join(rejected, "; ")))
 	}
 	run.ResolvedIPs = ips
 
-	// 2. Discover HTTP/3 Alt-Svc advertisement over TCP (best-effort) to catch non-443 QUIC ports.
-	quicPort := target.Port
-	if target.EnableTCP && target.EnableQUIC {
-		altSvc, advertisedPort := DiscoverAltSvc(ctx, ips[0], target.Port, sni, min(e.opts.ProbeTimeout, 5*time.Second))
-		run.AltSvcHeader = altSvc
-		run.AltSvcQUICPort = advertisedPort
-		if advertisedPort > 0 {
-			quicPort = advertisedPort
-		}
-	}
-
-	// 3. Probe every resolved IP across TCP TLS and QUIC/HTTP/3 in parallel!
-	samples := target.SampleCount
-	if samples < 1 {
-		samples = 1
-	}
-
-	var mu sync.Mutex
-	var wg sync.WaitGroup
+	// 2. Dispatch probing strategy based on wire protocol (TLS/QUIC vs STARTTLS vs SSH).
 	var probes []domain.TransportProbe
-
-	for sampleIdx := 0; sampleIdx < samples; sampleIdx++ {
-		profile := "default"
-		if sampleIdx > 0 {
-			profile = fmt.Sprintf("sample_%d", sampleIdx+1)
-		}
-
-		for ipIdx, ip := range ips {
-			// In multi-sample sweeps, only repeat additional samples on the first 2 IPs to keep latency bounded.
-			if sampleIdx > 0 && ipIdx >= 2 {
-				continue
-			}
-
-			if target.EnableTCP {
-				wg.Add(1)
-				go func(targetIP, prof string) {
-					defer wg.Done()
-					p := ProbeTCPTLS(ctx, run.ID, target.ID, targetIP, target.Port, sni, prof, DefaultBrowserCurvePreferences, e.opts.ProbeTimeout)
-					mu.Lock()
-					probes = append(probes, p)
-					mu.Unlock()
-				}(ip, profile)
-			}
-
-			if target.EnableQUIC {
-				wg.Add(1)
-				go func(targetIP, prof string) {
-					defer wg.Done()
-					p := ProbeQUICHTTP3(ctx, run.ID, target.ID, targetIP, quicPort, sni, prof, DefaultBrowserCurvePreferences, e.opts.ProbeTimeout)
-					mu.Lock()
-					probes = append(probes, p)
-					mu.Unlock()
-				}(ip, profile)
-			}
-		}
+	switch target.Protocol {
+	case domain.ProtocolPostgres, domain.ProtocolSMTP, domain.ProtocolLDAP, domain.ProtocolMySQL:
+		probes = e.runSTARTTLSProbes(ctx, run.ID, target, ips, sni, pctx)
+	case domain.ProtocolSSH:
+		probes = e.runSSHProbes(ctx, run.ID, target, ips)
+	default:
+		probes = e.runDualTransportTLSProbes(ctx, run, target, ips, sni, pctx)
 	}
-	wg.Wait()
 
-	// 4. Run active PQC group capability matrices on the best reachable TCP and QUIC probes
-	// (preferring IPv4 where available to minimize CDN IPv6 connection resets).
-	deep := target.ProbeDepth == domain.ProbeDepthDeep
-	firstTCPIdx := pickBestProbeIdx(probes, domain.TransportTCPTLS)
-	firstQUICIdx := pickBestProbeIdx(probes, domain.TransportQUICHTTP3)
-
-	var matrixWG sync.WaitGroup
-	if firstTCPIdx >= 0 {
-		matrixWG.Add(1)
-		go func(idx int) {
-			defer matrixWG.Done()
-			probes[idx].SupportedGroups = ProbeTCPGroupMatrix(ctx, probes[idx].RemoteIP, probes[idx].Port, sni, e.opts.ProbeTimeout, deep)
-		}(firstTCPIdx)
-	}
-	if firstQUICIdx >= 0 {
-		matrixWG.Add(1)
-		go func(idx int) {
-			defer matrixWG.Done()
-			probes[idx].SupportedGroups = ProbeQUICGroupMatrix(ctx, probes[idx].RemoteIP, probes[idx].Port, sni, e.opts.ProbeTimeout, deep)
-		}(firstQUICIdx)
-	}
-	matrixWG.Wait()
-
-	// Sort probes deterministically: default first, TCP then QUIC, then IP.
 	sort.Slice(probes, func(i, j int) bool {
 		if probes[i].ProbeProfile != probes[j].ProbeProfile {
 			return probes[i].ProbeProfile < probes[j].ProbeProfile
@@ -173,20 +135,19 @@ func (e *Engine) ScanTarget(
 		return probes[i].RemoteIP < probes[j].RemoteIP
 	})
 
-	// 5. Deduplicate observed certificates, collect issuers, check transport & CT status.
+	// 3. Deduplicate observed certificates, collect issuers, check transport & CT status.
 	certsBySHA := make(map[string]domain.CertificateRecord)
 	issuerSet := make(map[string]struct{})
-	anyCTCompliant := false
+	anyCTCompliant := target.Exposure == domain.ExposureInternal || target.Protocol == domain.ProtocolSSH
 
 	for _, p := range probes {
 		if !p.Reachable {
 			continue
 		}
-		if p.Transport == domain.TransportTCPTLS {
-			run.TCPReachable = true
-		}
 		if p.Transport == domain.TransportQUICHTTP3 {
 			run.QUICReachable = true
+		} else {
+			run.TCPReachable = true
 		}
 		for _, c := range p.Certificates {
 			certsBySHA[c.CertSHA256] = c
@@ -194,8 +155,10 @@ func (e *Engine) ScanTarget(
 		if leaf, ok := certsBySHA[p.LeafCertSHA256]; ok {
 			issuerLabel := nonEmpty(leaf.IssuerCN, leaf.IssuerOrg)
 			issuerSet[issuerLabel] = struct{}{}
-			if okCT, _, _ := EvaluateCTCompliance(p.SCTs, leaf.LifetimeDays); okCT {
-				anyCTCompliant = true
+			if target.Exposure != domain.ExposureInternal {
+				if okCT, _, _ := EvaluateCTCompliance(p.SCTs, leaf.LifetimeDays); okCT {
+					anyCTCompliant = true
+				}
 			}
 		}
 	}
@@ -206,7 +169,7 @@ func (e *Engine) ScanTarget(
 	}
 	sort.Slice(certs, func(i, j int) bool {
 		if certs[i].IsCA != certs[j].IsCA {
-			return !certs[i].IsCA // leaves first
+			return !certs[i].IsCA
 		}
 		return certs[i].CertSHA256 < certs[j].CertSHA256
 	})
@@ -224,11 +187,160 @@ func (e *Engine) ScanTarget(
 	run.MultiIssuerDetected = len(issuers) > 1
 	run.CTCompliant = anyCTCompliant
 	run.TransportDivergence, run.TransportDivergenceReasons = ComputeTransportDivergence(probes, certsBySHA)
-	run.PQCAssessment = AssessDualPlanePQC(probes, certsBySHA, completed)
+	run.PQCAssessment = AssessDualPlanePQCWithPolicy(probes, certsBySHA, target.Exposure, target.Protocol, completed)
 	run.DriftEvents = DetectDriftEvents(target, run, previousRun, certsBySHA, completed)
+	run.AgilityAssessment = AssessCryptoAgility(target, run, certsBySHA)
 	run.CompletedAt = &completed
 	run.DurationMS = int(completed.Sub(start).Milliseconds())
 
+	return run
+}
+
+func (e *Engine) runDualTransportTLSProbes(
+	ctx context.Context,
+	run *domain.ScanRun,
+	target domain.Target,
+	ips []string,
+	sni string,
+	pctx ProbeContext,
+) []domain.TransportProbe {
+	quicPort := target.Port
+	if target.EnableTCP && target.EnableQUIC {
+		altSvc, advertisedPort := DiscoverAltSvc(ctx, ips[0], target.Port, sni, pctx, min(e.opts.ProbeTimeout, 5*time.Second))
+		run.AltSvcHeader = altSvc
+		run.AltSvcQUICPort = advertisedPort
+		if advertisedPort > 0 {
+			quicPort = advertisedPort
+		}
+	}
+
+	samples := target.SampleCount
+	if samples < 1 {
+		samples = 1
+	}
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	var probes []domain.TransportProbe
+
+	for sampleIdx := 0; sampleIdx < samples; sampleIdx++ {
+		profile := "default"
+		if sampleIdx > 0 {
+			profile = fmt.Sprintf("sample_%d", sampleIdx+1)
+		}
+
+		for ipIdx, ip := range ips {
+			if sampleIdx > 0 && ipIdx >= 2 {
+				continue
+			}
+
+			if target.EnableTCP {
+				wg.Add(1)
+				go func(targetIP, prof string) {
+					defer wg.Done()
+					p := ProbeTCPTLSWithContext(ctx, run.ID, target.ID, targetIP, target.Port, sni, prof, DefaultBrowserCurvePreferences, pctx, e.opts.ProbeTimeout)
+					mu.Lock()
+					probes = append(probes, p)
+					mu.Unlock()
+				}(ip, profile)
+			}
+
+			if target.EnableQUIC {
+				wg.Add(1)
+				go func(targetIP, prof string) {
+					defer wg.Done()
+					p := ProbeQUICHTTP3WithContext(ctx, run.ID, target.ID, targetIP, quicPort, sni, prof, DefaultBrowserCurvePreferences, pctx, e.opts.ProbeTimeout)
+					mu.Lock()
+					probes = append(probes, p)
+					mu.Unlock()
+				}(ip, profile)
+			}
+		}
+	}
+	wg.Wait()
+
+	deep := target.ProbeDepth == domain.ProbeDepthDeep
+	firstTCPIdx := pickBestProbeIdx(probes, domain.TransportTCPTLS)
+	firstQUICIdx := pickBestProbeIdx(probes, domain.TransportQUICHTTP3)
+
+	var matrixWG sync.WaitGroup
+	if firstTCPIdx >= 0 {
+		matrixWG.Add(1)
+		go func(idx int) {
+			defer matrixWG.Done()
+			probes[idx].SupportedGroups = ProbeTCPGroupMatrix(ctx, probes[idx].RemoteIP, probes[idx].Port, sni, pctx, e.opts.ProbeTimeout, deep)
+		}(firstTCPIdx)
+	}
+	if firstQUICIdx >= 0 {
+		matrixWG.Add(1)
+		go func(idx int) {
+			defer matrixWG.Done()
+			probes[idx].SupportedGroups = ProbeQUICGroupMatrix(ctx, probes[idx].RemoteIP, probes[idx].Port, sni, pctx, e.opts.ProbeTimeout, deep)
+		}(firstQUICIdx)
+	}
+	matrixWG.Wait()
+
+	return probes
+}
+
+func (e *Engine) runSTARTTLSProbes(
+	ctx context.Context,
+	scanRunID uuid.UUID,
+	target domain.Target,
+	ips []string,
+	sni string,
+	pctx ProbeContext,
+) []domain.TransportProbe {
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	probes := make([]domain.TransportProbe, 0, len(ips))
+
+	for _, ip := range ips {
+		wg.Add(1)
+		go func(targetIP string) {
+			defer wg.Done()
+			p := ProbeSTARTTLS(ctx, scanRunID, target.ID, target.Protocol, targetIP, target.Port, sni, pctx, e.opts.ProbeTimeout)
+			mu.Lock()
+			probes = append(probes, p)
+			mu.Unlock()
+		}(ip)
+	}
+	wg.Wait()
+	return probes
+}
+
+func (e *Engine) runSSHProbes(
+	ctx context.Context,
+	scanRunID uuid.UUID,
+	target domain.Target,
+	ips []string,
+) []domain.TransportProbe {
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	probes := make([]domain.TransportProbe, 0, len(ips))
+
+	for _, ip := range ips {
+		wg.Add(1)
+		go func(targetIP string) {
+			defer wg.Done()
+			p := ProbeSSH(ctx, scanRunID, target.ID, targetIP, target.Port, e.opts.ProbeTimeout)
+			mu.Lock()
+			probes = append(probes, p)
+			mu.Unlock()
+		}(ip)
+	}
+	wg.Wait()
+	return probes
+}
+
+func (e *Engine) failRun(run *domain.ScanRun, target domain.Target, start time.Time, msg string) *domain.ScanRun {
+	completed := time.Now().UTC()
+	run.Status = "failed"
+	run.CompletedAt = &completed
+	run.DurationMS = int(completed.Sub(start).Milliseconds())
+	run.ErrorMessage = msg
+	run.PQCAssessment = AssessDualPlanePQCWithPolicy(nil, nil, target.Exposure, target.Protocol, completed)
+	run.AgilityAssessment = AssessCryptoAgility(target, run, nil)
 	return run
 }
 
@@ -281,4 +393,21 @@ func pickBestProbeIdx(probes []domain.TransportProbe, transport domain.Transport
 		}
 	}
 	return fallback
+}
+
+func defaultPortForProtocol(proto domain.Protocol) int {
+	switch proto {
+	case domain.ProtocolPostgres:
+		return 5432
+	case domain.ProtocolSMTP:
+		return 587
+	case domain.ProtocolLDAP:
+		return 389
+	case domain.ProtocolMySQL:
+		return 3306
+	case domain.ProtocolSSH:
+		return 22
+	default:
+		return 443
+	}
 }

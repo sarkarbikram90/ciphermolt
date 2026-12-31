@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -11,6 +12,7 @@ import (
 	"github.com/sarkarbikram90/keypath-discovery/internal/api"
 	"github.com/sarkarbikram90/keypath-discovery/internal/config"
 	"github.com/sarkarbikram90/keypath-discovery/internal/scanner"
+	"github.com/sarkarbikram90/keypath-discovery/internal/security"
 	"github.com/sarkarbikram90/keypath-discovery/internal/store"
 	"github.com/sarkarbikram90/keypath-discovery/internal/worker"
 )
@@ -22,8 +24,43 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	netPolicy, err := security.NewNetworkPolicy(security.PolicyConfig{
+		AllowedCIDRs:       cfg.AllowedCIDRs,
+		BlockedCIDRs:       cfg.BlockedCIDRs,
+		BlockCloudMetadata: cfg.BlockCloudMetadata,
+		AllowPrivateIPs:    cfg.AllowPrivateIPs,
+	})
+	if err != nil {
+		logger.Error("invalid network guardrail policy", "err", err)
+		os.Exit(1)
+	}
+
+	auth, err := security.NewAuthenticator(security.AuthConfig{
+		Mode:          cfg.AuthMode,
+		APIKeysRaw:    cfg.APIKeysRaw,
+		JWTHMACSecret: cfg.JWTHMACSecret,
+		JWTIssuer:     cfg.JWTIssuer,
+		JWTAudience:   cfg.JWTAudience,
+	}, logger)
+	if err != nil {
+		logger.Error("invalid auth/RBAC configuration", "err", err)
+		os.Exit(1)
+	}
+
+	var defaultRoots *x509.CertPool
+	var defaultCAName string
+	if cfg.CustomCAFile != "" {
+		pool, _, count, err := scanner.LoadCABundleFromFile(cfg.CustomCAFile)
+		if err != nil {
+			logger.Error("failed loading KEYPATH_CUSTOM_CA_FILE", "path", cfg.CustomCAFile, "err", err)
+			os.Exit(1)
+		}
+		defaultRoots = pool
+		defaultCAName = "env-custom-ca"
+		logger.Info("loaded default enterprise CA bundle", "path", cfg.CustomCAFile, "cert_count", count)
+	}
+
 	var repo store.Repository
-	var err error
 	if strings.EqualFold(cfg.StorageMode, "memory") {
 		logger.Warn("starting with ephemeral in-memory storage (dev preview mode)")
 		repo = store.NewMemoryStore()
@@ -42,12 +79,14 @@ func main() {
 	}
 
 	engine := scanner.NewEngine(scanner.EngineOptions{
-		ProbeTimeout:    cfg.ProbeTimeout,
-		MaxIPsPerTarget: cfg.MaxIPsPerTarget,
+		ProbeTimeout:       cfg.ProbeTimeout,
+		MaxIPsPerTarget:    cfg.MaxIPsPerTarget,
+		NetworkPolicy:      netPolicy,
+		DefaultCustomRoots: defaultRoots,
+		DefaultCAName:      defaultCAName,
 	})
 	ctMonitor := scanner.NewCTMonitor(cfg.CTBaseURL, cfg.CTQueryTimeout)
 
-	// Optional embedded worker mode for single-node local or dev setups.
 	if cfg.EnableEmbeddedWork {
 		runner := worker.NewRunner(repo, engine, ctMonitor, worker.Options{
 			WorkerID:          cfg.WorkerID + "-embedded",
@@ -59,7 +98,7 @@ func main() {
 		go runner.Start(ctx)
 	}
 
-	srv := api.NewServer(repo, engine, ctMonitor, cfg.CORSOrigins, cfg.RateLimitPerMin, logger)
+	srv := api.NewServer(repo, engine, ctMonitor, cfg.CORSOrigins, cfg.RateLimitPerMin, logger, auth)
 	if err := api.StartHTTPServer(ctx, cfg.HTTPAddr, srv, logger); err != nil {
 		logger.Error("API server exited with error", "err", err)
 		os.Exit(1)

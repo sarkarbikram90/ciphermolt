@@ -15,7 +15,7 @@ import (
 	"github.com/sarkarbikram90/keypath-discovery/internal/domain"
 )
 
-// ProbeTCPTLS performs a TLS-over-TCP handshake to a specific remote IP and port.
+// ProbeTCPTLS performs a TLS-over-TCP handshake using default system roots.
 func ProbeTCPTLS(
 	ctx context.Context,
 	scanRunID, targetID uuid.UUID,
@@ -24,6 +24,22 @@ func ProbeTCPTLS(
 	sni string,
 	profile string,
 	curves []tls.CurveID,
+	timeout time.Duration,
+) domain.TransportProbe {
+	return ProbeTCPTLSWithContext(ctx, scanRunID, targetID, ip, port, sni, profile, curves, ProbeContext{}, timeout)
+}
+
+// ProbeTCPTLSWithContext performs a TLS-over-TCP handshake with Enterprise Private PKI CA trust
+// and mTLS CertificateRequest detection / optional client-certificate authentication.
+func ProbeTCPTLSWithContext(
+	ctx context.Context,
+	scanRunID, targetID uuid.UUID,
+	ip string,
+	port int,
+	sni string,
+	profile string,
+	curves []tls.CurveID,
+	pctx ProbeContext,
 	timeout time.Duration,
 ) domain.TransportProbe {
 	now := time.Now().UTC()
@@ -43,15 +59,17 @@ func ProbeTCPTLS(
 		curves = DefaultBrowserCurvePreferences
 	}
 
+	mtlsObs := newMTLSObserver(pctx)
 	addr := net.JoinHostPort(ip, strconv.Itoa(port))
 	dialer := &tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: timeout},
 		Config: &tls.Config{
-			ServerName:         sni,
-			InsecureSkipVerify: true, // Always capture peer certs; verify explicitly in AnalyzeChain.
-			MinVersion:         tls.VersionTLS10,
-			NextProtos:         []string{"h2", "http/1.1"},
-			CurvePreferences:   curves,
+			ServerName:           sni,
+			InsecureSkipVerify:   true, // Always capture peer certs; verify explicitly in AnalyzeChainWithRoots.
+			MinVersion:           tls.VersionTLS10,
+			NextProtos:           []string{"h2", "http/1.1"},
+			CurvePreferences:     curves,
+			GetClientCertificate: mtlsObs.GetClientCertificate,
 		},
 	}
 
@@ -63,6 +81,13 @@ func ProbeTCPTLS(
 	elapsed := time.Since(start)
 	probe.HandshakeMS = int(elapsed.Milliseconds())
 
+	if mtlsInfo := mtlsObs.Snapshot(err); mtlsInfo != nil {
+		probe.MTLSRequested = mtlsInfo.Requested
+		probe.MTLSRequired = mtlsInfo.Required
+		probe.MTLSAuthenticated = mtlsInfo.Authenticated
+		probe.MTLSDetails = mtlsInfo
+	}
+
 	if err != nil {
 		probe.Reachable = false
 		probe.ErrorMessage = err.Error()
@@ -72,7 +97,7 @@ func ProbeTCPTLS(
 
 	tlsConn := conn.(*tls.Conn)
 	cs := tlsConn.ConnectionState()
-	populateProbeFromTLSState(&probe, cs, sni, now)
+	populateProbeFromTLSStateWithContext(&probe, cs, sni, pctx, now)
 	return probe
 }
 
@@ -82,12 +107,12 @@ func ProbeTCPGroupMatrix(
 	ip string,
 	port int,
 	sni string,
+	pctx ProbeContext,
 	timeout time.Duration,
 	deep bool,
 ) []domain.GroupProbeResult {
 	curves := PQCMatrixCurves
 	if !deep {
-		// Standard mode tests primary hybrid/pure PQC groups + X25519 baseline.
 		curves = []tls.CurveID{
 			tls.X25519MLKEM768,
 			tls.SecP256r1MLKEM768,
@@ -116,16 +141,21 @@ func ProbeTCPGroupMatrix(
 			}
 
 			addr := net.JoinHostPort(ip, strconv.Itoa(port))
+			tlsCfg := &tls.Config{
+				ServerName:         sni,
+				InsecureSkipVerify: true,
+				MinVersion:         tls.VersionTLS13,
+				MaxVersion:         tls.VersionTLS13,
+				NextProtos:         []string{"h2", "http/1.1"},
+				CurvePreferences:   []tls.CurveID{cid},
+			}
+			if pctx.ClientCert != nil {
+				tlsCfg.Certificates = []tls.Certificate{*pctx.ClientCert}
+			}
+
 			dialer := &tls.Dialer{
 				NetDialer: &net.Dialer{Timeout: timeout},
-				Config: &tls.Config{
-					ServerName:         sni,
-					InsecureSkipVerify: true,
-					MinVersion:         tls.VersionTLS13,
-					MaxVersion:         tls.VersionTLS13,
-					NextProtos:         []string{"h2", "http/1.1"},
-					CurvePreferences:   []tls.CurveID{cid},
-				},
+				Config:    tlsCfg,
 			}
 
 			pCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -156,17 +186,22 @@ func ProbeTCPGroupMatrix(
 }
 
 // DiscoverAltSvc sends a lightweight HTTPS HEAD request to detect HTTP/3 Alt-Svc advertisements.
-func DiscoverAltSvc(ctx context.Context, ip string, port int, sni string, timeout time.Duration) (altSvc string, quicPort int) {
+func DiscoverAltSvc(ctx context.Context, ip string, port int, sni string, pctx ProbeContext, timeout time.Duration) (altSvc string, quicPort int) {
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	addr := net.JoinHostPort(ip, strconv.Itoa(port))
+	tlsCfg := &tls.Config{
+		ServerName:         sni,
+		InsecureSkipVerify: true,
+		CurvePreferences:   DefaultBrowserCurvePreferences,
+	}
+	if pctx.ClientCert != nil {
+		tlsCfg.Certificates = []tls.Certificate{*pctx.ClientCert}
+	}
+
 	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{
-			ServerName:         sni,
-			InsecureSkipVerify: true,
-			CurvePreferences:   DefaultBrowserCurvePreferences,
-		},
+		TLSClientConfig: tlsCfg,
 		DialContext: func(dCtx context.Context, network, _ string) (net.Conn, error) {
 			return (&net.Dialer{Timeout: timeout}).DialContext(dCtx, network, addr)
 		},
@@ -202,9 +237,7 @@ func DiscoverAltSvc(ctx context.Context, ip string, port int, sni string, timeou
 	return altSvc, quicPort
 }
 
-// populateProbeFromTLSState extracts uniform cryptographic, X.509, chain, OCSP, and SCT telemetry
-// from Go's tls.ConnectionState (shared by both TCP TLS and QUIC/HTTP/3 probes).
-func populateProbeFromTLSState(probe *domain.TransportProbe, cs tls.ConnectionState, sni string, now time.Time) {
+func populateProbeFromTLSStateWithContext(probe *domain.TransportProbe, cs tls.ConnectionState, sni string, pctx ProbeContext, now time.Time) {
 	probe.Reachable = true
 	probe.TLSVersion = FormatTLSVersion(cs.Version)
 	probe.CipherSuite = tls.CipherSuiteName(cs.CipherSuite)
@@ -219,9 +252,10 @@ func populateProbeFromTLSState(probe *domain.TransportProbe, cs tls.ConnectionSt
 	probe.HelloRetryRequest = cs.HelloRetryRequest
 	probe.ECHAccepted = cs.ECHAccepted
 
-	chainAnalysis, certRecords := AnalyzeChain(cs.PeerCertificates, sni, now)
+	chainAnalysis, certRecords := AnalyzeChainWithRoots(cs.PeerCertificates, sni, pctx.CustomRoots, pctx.CABundleName, now)
 	probe.ChainAnalysis = chainAnalysis
 	probe.Trusted = chainAnalysis.Trusted
+	probe.TrustSource = chainAnalysis.TrustSource
 	probe.VerifyError = chainAnalysis.VerifyError
 	probe.Certificates = certRecords
 
@@ -239,7 +273,6 @@ func populateProbeFromTLSState(probe *domain.TransportProbe, cs tls.ConnectionSt
 		probe.ServerSigIsPQC = sigIsPQC
 		probe.ServerSigSource = sigSource
 
-		// Parse OCSP stapling response if provided.
 		if len(cs.OCSPResponse) > 0 {
 			probe.OCSPStapled = true
 			var issuerCert *x509.Certificate
@@ -249,7 +282,6 @@ func populateProbeFromTLSState(probe *domain.TransportProbe, cs tls.ConnectionSt
 			probe.OCSPStatus = ParseOCSPStatus(cs.OCSPResponse, issuerCert)
 		}
 
-		// Collect SCTs from all three RFC 6962 delivery mechanisms.
 		var allSCTs []domain.SCTRecord
 		allSCTs = append(allSCTs, ParseEmbeddedSCTs(cs.PeerCertificates[0], leaf.CertSHA256)...)
 		allSCTs = append(allSCTs, ParseTLSExtensionSCTs(cs.SignedCertificateTimestamps, leaf.CertSHA256)...)

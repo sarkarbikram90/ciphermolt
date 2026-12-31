@@ -6,3 +6,13 @@ import _ "embed"
 //
 //go:embed 000001_init.sql
 var InitSQL string
+
+// EnterpriseInternalSQL embeds the v2 enterprise internal crypto-agility schema migration.
+//
+//go:embed 000002_enterprise_internal.sql
+var EnterpriseInternalSQL string
+
+// All returns ordered idempotent SQL migrations to apply on startup.
+func All() []string {
+	return []string{InitSQL, EnterpriseInternalSQL}
+}

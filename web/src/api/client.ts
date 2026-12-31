@@ -1,10 +1,18 @@
 import type {
+  BlastRadiusReport,
+  CABundle,
   CBOMDocument,
   CertificateRecord,
+  Criticality,
   CTLogEntry,
   DashboardOverview,
+  DiscoveredService,
   DriftEvent,
+  Exposure,
+  MTLSProfile,
+  Protocol,
   ScanRun,
+  SecurityPolicyInfo,
   Target,
 } from '../types';
 
@@ -36,13 +44,82 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getDashboard: () => request<DashboardOverview>('/api/v1/dashboard'),
+  getSecurityPolicy: () => request<SecurityPolicyInfo>('/api/v1/security/policy'),
+  getBlastRadius: () => request<BlastRadiusReport>('/api/v1/analytics/blast-radius'),
 
+  // Enterprise Private PKI CA Bundles & Zero-Secret mTLS Profiles
+  listCABundles: () =>
+    request<{ ca_bundles: CABundle[] }>('/api/v1/ca-bundles').then((r) => r.ca_bundles),
+  createCABundle: (payload: { name: string; description?: string; pem_bundle: string }) =>
+    request<CABundle>('/api/v1/ca-bundles', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteCABundle: (id: string) =>
+    request<void>(`/api/v1/ca-bundles/${id}`, { method: 'DELETE' }),
+
+  listMTLSProfiles: () =>
+    request<{ mtls_profiles: MTLSProfile[] }>('/api/v1/mtls-profiles').then((r) => r.mtls_profiles),
+  createMTLSProfile: (payload: {
+    name: string;
+    description?: string;
+    cert_source: string;
+    key_source: string;
+    verify_now?: boolean;
+  }) =>
+    request<MTLSProfile>('/api/v1/mtls-profiles', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteMTLSProfile: (id: string) =>
+    request<void>(`/api/v1/mtls-profiles/${id}`, { method: 'DELETE' }),
+
+  // Internal Discovery & Bulk Import
+  discoverCIDR: (payload: {
+    cidr: string;
+    ports?: number[];
+    exposure?: Exposure;
+    owner_team?: string;
+    environment?: string;
+    criticality?: Criticality;
+    ca_bundle_id?: string;
+    mtls_profile_id?: string;
+    auto_register?: boolean;
+    enqueue_scans?: boolean;
+  }) =>
+    request<{
+      cidr: string;
+      hosts_scanned: number;
+      services_found: number;
+      registered: number;
+      enqueued_scans: number;
+      services: DiscoveredService[];
+    }>('/api/v1/discovery/cidr', { method: 'POST', body: JSON.stringify(payload) }),
+
+  bulkImportTargets: (payload: {
+    targets: { hostname: string; port?: number; protocol?: Protocol; owner_team?: string }[];
+    default_exposure?: Exposure;
+    default_protocol?: Protocol;
+    default_owner_team?: string;
+    default_environment?: string;
+    default_criticality?: Criticality;
+    default_ca_bundle_id?: string;
+    default_mtls_profile_id?: string;
+    enqueue_scans?: boolean;
+  }) =>
+    request<{ created_count: number; skipped_count: number; skipped?: string[] }>('/api/v1/targets/bulk', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Targets & Scans
   listTargets: () => request<{ targets: Target[] }>('/api/v1/targets').then((r) => r.targets),
 
   createTarget: (payload: {
     hostname: string;
     port: number;
     sni?: string;
+    exposure?: Exposure;
+    protocol?: Protocol;
+    ca_bundle_id?: string;
+    mtls_profile_id?: string;
+    owner_team?: string;
+    environment?: string;
+    criticality?: Criticality;
     tags?: string[];
     expected_issuers?: string[];
     enable_tcp?: boolean;
@@ -76,6 +153,12 @@ export const api = {
   instantScan: (payload: {
     hostname: string;
     port?: number;
+    exposure?: Exposure;
+    protocol?: Protocol;
+    ca_bundle_id?: string;
+    mtls_profile_id?: string;
+    owner_team?: string;
+    environment?: string;
     enable_tcp?: boolean;
     enable_quic?: boolean;
     probe_depth?: 'standard' | 'deep';

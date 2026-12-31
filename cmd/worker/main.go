@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
 	"log/slog"
 	"net/http"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/sarkarbikram90/keypath-discovery/internal/config"
 	"github.com/sarkarbikram90/keypath-discovery/internal/scanner"
+	"github.com/sarkarbikram90/keypath-discovery/internal/security"
 	"github.com/sarkarbikram90/keypath-discovery/internal/store"
 	"github.com/sarkarbikram90/keypath-discovery/internal/worker"
 )
@@ -23,6 +25,30 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	netPolicy, err := security.NewNetworkPolicy(security.PolicyConfig{
+		AllowedCIDRs:       cfg.AllowedCIDRs,
+		BlockedCIDRs:       cfg.BlockedCIDRs,
+		BlockCloudMetadata: cfg.BlockCloudMetadata,
+		AllowPrivateIPs:    cfg.AllowPrivateIPs,
+	})
+	if err != nil {
+		logger.Error("worker invalid network guardrail policy", "err", err)
+		os.Exit(1)
+	}
+
+	var defaultRoots *x509.CertPool
+	var defaultCAName string
+	if cfg.CustomCAFile != "" {
+		pool, _, count, err := scanner.LoadCABundleFromFile(cfg.CustomCAFile)
+		if err != nil {
+			logger.Error("worker failed loading KEYPATH_CUSTOM_CA_FILE", "path", cfg.CustomCAFile, "err", err)
+			os.Exit(1)
+		}
+		defaultRoots = pool
+		defaultCAName = "env-custom-ca"
+		logger.Info("worker loaded default enterprise CA bundle", "path", cfg.CustomCAFile, "cert_count", count)
+	}
 
 	repo, err := store.NewPostgresStore(ctx, cfg.DatabaseURL, cfg.DBMinConns, cfg.DBMaxConns, logger)
 	if err != nil {
@@ -36,7 +62,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Expose Prometheus /metrics and Kubernetes /healthz on worker health port.
 	metricsAddr := os.Getenv("KEYPATH_WORKER_METRICS_ADDR")
 	if strings.TrimSpace(metricsAddr) == "" {
 		metricsAddr = ":9090"
@@ -63,8 +88,11 @@ func main() {
 	}()
 
 	engine := scanner.NewEngine(scanner.EngineOptions{
-		ProbeTimeout:    cfg.ProbeTimeout,
-		MaxIPsPerTarget: cfg.MaxIPsPerTarget,
+		ProbeTimeout:       cfg.ProbeTimeout,
+		MaxIPsPerTarget:    cfg.MaxIPsPerTarget,
+		NetworkPolicy:      netPolicy,
+		DefaultCustomRoots: defaultRoots,
+		DefaultCAName:      defaultCAName,
 	})
 	ctMonitor := scanner.NewCTMonitor(cfg.CTBaseURL, cfg.CTQueryTimeout)
 

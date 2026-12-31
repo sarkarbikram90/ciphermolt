@@ -6,12 +6,47 @@ import (
 	"github.com/google/uuid"
 )
 
-// Transport identifies the network & TLS transport layer probed.
+// Transport identifies the network & cryptographic transport layer probed.
 type Transport string
 
 const (
-	TransportTCPTLS    Transport = "tcp_tls"
-	TransportQUICHTTP3 Transport = "quic_http3"
+	TransportTCPTLS           Transport = "tcp_tls"
+	TransportQUICHTTP3        Transport = "quic_http3"
+	TransportSTARTTLSPostgres Transport = "starttls_postgres"
+	TransportSTARTTLSSMTP     Transport = "starttls_smtp"
+	TransportSTARTTLSLDAP     Transport = "starttls_ldap"
+	TransportSTARTTLSMySQL    Transport = "starttls_mysql"
+	TransportSSH              Transport = "ssh"
+)
+
+// Exposure distinguishes internet-facing public PKI assets from private enterprise internal systems.
+type Exposure string
+
+const (
+	ExposurePublic   Exposure = "public"
+	ExposureInternal Exposure = "internal"
+)
+
+// Protocol identifies the application-layer wire protocol for a monitored target.
+type Protocol string
+
+const (
+	ProtocolTLS      Protocol = "tls"
+	ProtocolPostgres Protocol = "postgres"
+	ProtocolSMTP     Protocol = "smtp"
+	ProtocolLDAP     Protocol = "ldap"
+	ProtocolMySQL    Protocol = "mysql"
+	ProtocolSSH      Protocol = "ssh"
+)
+
+// Criticality indicates business impact tier for CA rotation blast-radius prioritization.
+type Criticality string
+
+const (
+	CriticalityLow      Criticality = "low"
+	CriticalityMedium   Criticality = "medium"
+	CriticalityHigh     Criticality = "high"
+	CriticalityCritical Criticality = "critical"
 )
 
 // ProbeDepth controls how thorough the active PQC/TLS matrix probing is.
@@ -51,7 +86,7 @@ const (
 	ConfPQCUnknown          ConfidentialityPQCStatus = "UNKNOWN"
 )
 
-// AuthenticationPQCStatus classifies TLS server signature and X.509 certificate chain posture.
+// AuthenticationPQCStatus classifies TLS/SSH server signature and X.509 certificate chain posture.
 type AuthenticationPQCStatus string
 
 const (
@@ -78,16 +113,17 @@ const (
 type DriftEventType string
 
 const (
-	DriftRenewalKeyRotated        DriftEventType = "RENEWAL_KEY_ROTATED"
-	DriftRenewalKeyReused         DriftEventType = "RENEWAL_KEY_REUSED"
-	DriftIssuerChanged            DriftEventType = "ISSUER_CHANGED"
-	DriftMultiIssuerDetected      DriftEventType = "MULTI_ISSUER_DETECTED"
-	DriftTransportCertDivergence  DriftEventType = "TRANSPORT_CERT_DIVERGENCE"
-	DriftTransportPQCDivergence   DriftEventType = "TRANSPORT_PQC_DIVERGENCE"
-	DriftPQCRegression            DriftEventType = "PQC_REGRESSION"
-	DriftPQCUpgrade               DriftEventType = "PQC_UPGRADE"
-	DriftUnexpectedCAInCT         DriftEventType = "UNEXPECTED_CA_IN_CT"
-	DriftCertExpiringSoon         DriftEventType = "CERT_EXPIRING_SOON"
+	DriftRenewalKeyRotated       DriftEventType = "RENEWAL_KEY_ROTATED"
+	DriftRenewalKeyReused        DriftEventType = "RENEWAL_KEY_REUSED"
+	DriftIssuerChanged           DriftEventType = "ISSUER_CHANGED"
+	DriftMultiIssuerDetected     DriftEventType = "MULTI_ISSUER_DETECTED"
+	DriftTransportCertDivergence DriftEventType = "TRANSPORT_CERT_DIVERGENCE"
+	DriftTransportPQCDivergence  DriftEventType = "TRANSPORT_PQC_DIVERGENCE"
+	DriftPQCRegression           DriftEventType = "PQC_REGRESSION"
+	DriftPQCUpgrade              DriftEventType = "PQC_UPGRADE"
+	DriftUnexpectedCAInCT        DriftEventType = "UNEXPECTED_CA_IN_CT"
+	DriftCertExpiringSoon        DriftEventType = "CERT_EXPIRING_SOON"
+	DriftSTARTTLSDisabled        DriftEventType = "STARTTLS_DISABLED"
 )
 
 // Severity levels for drift events and findings.
@@ -101,26 +137,61 @@ const (
 	SeverityCritical Severity = "critical"
 )
 
-// Target defines an internet or internal TLS/QUIC endpoint monitored by Keypath Discovery.
+// CABundle stores an Enterprise Private PKI Root/Intermediate CA PEM bundle (public certs only).
+type CABundle struct {
+	ID          uuid.UUID `json:"id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
+	PEMBundle   string    `json:"pem_bundle,omitempty"`
+	CertCount   int       `json:"cert_count"`
+	Subjects    []string  `json:"subjects"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+// MTLSProfile references a zero-secret client certificate & private key source (file: or env:)
+// used when probing mTLS-protected internal enterprise services.
+type MTLSProfile struct {
+	ID          uuid.UUID  `json:"id"`
+	Name        string     `json:"name"`
+	Description string     `json:"description"`
+	CertSource  string     `json:"cert_source"` // e.g. file:/etc/keypath/mtls/client.crt or env:KEYPATH_MTLS_CERT
+	KeySource   string     `json:"-"`           // NEVER serialized to HTTP JSON responses
+	KeySourceID string     `json:"key_source_redacted,omitempty"`
+	SubjectCN   string     `json:"subject_cn"`
+	IssuerCN    string     `json:"issuer_cn"`
+	NotAfter    *time.Time `json:"not_after,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
+}
+
+// Target defines a public or internal enterprise endpoint monitored by Keypath Discovery.
 type Target struct {
-	ID                  uuid.UUID  `json:"id"`
-	Hostname            string     `json:"hostname"`
-	Port                int        `json:"port"`
-	SNI                 string     `json:"sni"`
-	Tags                []string   `json:"tags"`
-	ExpectedIssuers     []string   `json:"expected_issuers"`
-	EnableTCP           bool       `json:"enable_tcp"`
-	EnableQUIC          bool       `json:"enable_quic"`
-	EnableCT            bool       `json:"enable_ct"`
-	ProbeDepth          ProbeDepth `json:"probe_depth"`
-	SampleCount         int        `json:"sample_count"`
-	ScanIntervalSeconds int        `json:"scan_interval_seconds"`
-	NextScanAt          time.Time  `json:"next_scan_at"`
-	LastScanAt          *time.Time `json:"last_scan_at,omitempty"`
-	LastCTSyncAt        *time.Time `json:"last_ct_sync_at,omitempty"`
-	Enabled             bool       `json:"enabled"`
-	CreatedAt           time.Time  `json:"created_at"`
-	UpdatedAt           time.Time  `json:"updated_at"`
+	ID                  uuid.UUID   `json:"id"`
+	Hostname            string      `json:"hostname"`
+	Port                int         `json:"port"`
+	SNI                 string      `json:"sni"`
+	Exposure            Exposure    `json:"exposure"`
+	Protocol            Protocol    `json:"protocol"`
+	CABundleID          *uuid.UUID  `json:"ca_bundle_id,omitempty"`
+	MTLSProfileID       *uuid.UUID  `json:"mtls_profile_id,omitempty"`
+	OwnerTeam           string      `json:"owner_team"`
+	Environment         string      `json:"environment"`
+	Criticality         Criticality `json:"criticality"`
+	Tags                []string    `json:"tags"`
+	ExpectedIssuers     []string    `json:"expected_issuers"`
+	EnableTCP           bool        `json:"enable_tcp"`
+	EnableQUIC          bool        `json:"enable_quic"`
+	EnableCT            bool        `json:"enable_ct"`
+	ProbeDepth          ProbeDepth  `json:"probe_depth"`
+	SampleCount         int         `json:"sample_count"`
+	ScanIntervalSeconds int         `json:"scan_interval_seconds"`
+	NextScanAt          time.Time   `json:"next_scan_at"`
+	LastScanAt          *time.Time  `json:"last_scan_at,omitempty"`
+	LastCTSyncAt        *time.Time  `json:"last_ct_sync_at,omitempty"`
+	Enabled             bool        `json:"enabled"`
+	CreatedAt           time.Time   `json:"created_at"`
+	UpdatedAt           time.Time   `json:"updated_at"`
 
 	// LatestScan is optionally populated on list/detail endpoints.
 	LatestScan *ScanSummary `json:"latest_scan,omitempty"`
@@ -148,6 +219,8 @@ type ScanSummary struct {
 	ConfPQCScore        int                      `json:"conf_pqc_score"`
 	AuthPQCStatus       AuthenticationPQCStatus  `json:"auth_pqc_status"`
 	AuthPQCScore        int                      `json:"auth_pqc_score"`
+	AgilityScore        int                      `json:"agility_score"`
+	AgilityGrade        string                   `json:"agility_grade"`
 	OverallPQCPosture   OverallPQCPosture        `json:"overall_pqc_posture"`
 	ObservedIssuers     []string                 `json:"observed_issuers"`
 	PrimaryKEX          string                   `json:"primary_kex,omitempty"`
@@ -191,7 +264,7 @@ type CertificateRecord struct {
 	OCSPURLs          []string  `json:"ocsp_urls,omitempty"`
 	CRLURLs           []string  `json:"crl_urls,omitempty"`
 	PolicyOIDs        []string  `json:"policy_oids,omitempty"`
-	CABLifetimeStatus string    `json:"cab_lifetime_status"` // COMPLIANT_47D, COMPLIANT_100D, COMPLIANT_200D, LEGACY_398D, EXCEEDS_398D
+	CABLifetimeStatus string    `json:"cab_lifetime_status"`
 	EmbeddedSCTCount  int       `json:"embedded_sct_count"`
 	RawPEM            string    `json:"raw_pem,omitempty"`
 	FirstSeenAt       time.Time `json:"first_seen_at"`
@@ -204,7 +277,7 @@ type SCTRecord struct {
 	ScanRunID     uuid.UUID `json:"scan_run_id,omitempty"`
 	ProbeID       uuid.UUID `json:"probe_id,omitempty"`
 	CertSHA256    string    `json:"cert_sha256"`
-	Source        string    `json:"source"` // x509_embedded, tls_extension, ocsp_stapled
+	Source        string    `json:"source"`
 	Version       int       `json:"version"`
 	LogIDBase64   string    `json:"log_id_base64"`
 	LogName       string    `json:"log_name"`
@@ -216,43 +289,44 @@ type SCTRecord struct {
 
 // ChainLink summarizes one certificate in the presented or verified chain.
 type ChainLink struct {
-	Position    int       `json:"position"`
-	Role        string    `json:"role"` // leaf, intermediate, root
-	CertSHA256  string    `json:"cert_sha256"`
-	SPKISHA256  string    `json:"spki_sha256"`
-	SubjectCN   string    `json:"subject_cn"`
-	IssuerCN    string    `json:"issuer_cn"`
-	IssuerOrg   string    `json:"issuer_org"`
-	PubKeyAlg   string    `json:"pub_key_alg"`
-	PubKeyBits  int       `json:"pub_key_bits"`
-	PubKeyPQC   bool      `json:"pub_key_pqc"`
-	SigAlg      string    `json:"sig_alg"`
-	SigPQC      bool      `json:"sig_pqc"`
-	NotBefore   time.Time `json:"not_before"`
-	NotAfter    time.Time `json:"not_after"`
-	IsCA        bool      `json:"is_ca"`
-	SelfSigned  bool      `json:"self_signed"`
-	WeakCrypto  bool      `json:"weak_crypto"`
+	Position   int       `json:"position"`
+	Role       string    `json:"role"` // leaf, intermediate, root
+	CertSHA256 string    `json:"cert_sha256"`
+	SPKISHA256 string    `json:"spki_sha256"`
+	SubjectCN  string    `json:"subject_cn"`
+	IssuerCN   string    `json:"issuer_cn"`
+	IssuerOrg  string    `json:"issuer_org"`
+	PubKeyAlg  string    `json:"pub_key_alg"`
+	PubKeyBits int       `json:"pub_key_bits"`
+	PubKeyPQC  bool      `json:"pub_key_pqc"`
+	SigAlg     string    `json:"sig_alg"`
+	SigPQC     bool      `json:"sig_pqc"`
+	NotBefore  time.Time `json:"not_before"`
+	NotAfter   time.Time `json:"not_after"`
+	IsCA       bool      `json:"is_ca"`
+	SelfSigned bool      `json:"self_signed"`
+	WeakCrypto bool      `json:"weak_crypto"`
 }
 
 // ChainAnalysis holds deep trust-chain diagnostics for a single TLS/QUIC handshake.
 type ChainAnalysis struct {
-	Trusted                bool        `json:"trusted"`
-	VerifyError            string      `json:"verify_error,omitempty"`
-	PresentedDepth         int         `json:"presented_depth"`
-	VerifiedPathCount      int         `json:"verified_path_count"`
-	RootSentOnWire         bool        `json:"root_sent_on_wire"`
-	IncompleteChain        bool        `json:"incomplete_chain"`
-	HasWeakSignature       bool        `json:"has_weak_signature"`
-	HasWeakKey             bool        `json:"has_weak_key"`
-	HasExpiredCert         bool        `json:"has_expired_cert"`
-	SoonestExpiry          *time.Time  `json:"soonest_expiry,omitempty"`
-	SoonestExpiryRole      string      `json:"soonest_expiry_role,omitempty"`
-	RootCAName             string      `json:"root_ca_name,omitempty"`
-	IntermediateCAName     string      `json:"intermediate_ca_name,omitempty"`
-	Links                  []ChainLink `json:"links"`
-	VerifiedChainSubjects  [][]string  `json:"verified_chain_subjects,omitempty"`
-	Issues                 []string    `json:"issues,omitempty"`
+	Trusted               bool        `json:"trusted"`
+	TrustSource           string      `json:"trust_source,omitempty"` // system_roots, enterprise_ca_bundle, untrusted
+	VerifyError           string      `json:"verify_error,omitempty"`
+	PresentedDepth        int         `json:"presented_depth"`
+	VerifiedPathCount     int         `json:"verified_path_count"`
+	RootSentOnWire        bool        `json:"root_sent_on_wire"`
+	IncompleteChain       bool        `json:"incomplete_chain"`
+	HasWeakSignature      bool        `json:"has_weak_signature"`
+	HasWeakKey            bool        `json:"has_weak_key"`
+	HasExpiredCert        bool        `json:"has_expired_cert"`
+	SoonestExpiry         *time.Time  `json:"soonest_expiry,omitempty"`
+	SoonestExpiryRole     string      `json:"soonest_expiry_role,omitempty"`
+	RootCAName            string      `json:"root_ca_name,omitempty"`
+	IntermediateCAName    string      `json:"intermediate_ca_name,omitempty"`
+	Links                 []ChainLink `json:"links"`
+	VerifiedChainSubjects [][]string  `json:"verified_chain_subjects,omitempty"`
+	Issues                []string    `json:"issues,omitempty"`
 }
 
 // GroupProbeResult records the result of actively probing a specific key exchange group.
@@ -268,7 +342,33 @@ type GroupProbeResult struct {
 	Error             string `json:"error,omitempty"`
 }
 
-// TransportProbe represents one TCP TLS or QUIC/HTTP/3 handshake observation.
+// MTLSDetails captures server CertificateRequest details observed during TLS/QUIC handshakes.
+type MTLSDetails struct {
+	Requested               bool     `json:"requested"`
+	Required                bool     `json:"required"`
+	Authenticated           bool     `json:"authenticated"`
+	ProfileUsed             string   `json:"profile_used,omitempty"`
+	AcceptableCAs           []string `json:"acceptable_cas,omitempty"`
+	ClientSignatureSchemes  []string `json:"client_signature_schemes,omitempty"`
+	AcceptsPQCClientSig     bool     `json:"accepts_pqc_client_sig"`
+}
+
+// SSHDetails captures unauthenticated SSH KEXINIT cryptographic posture on port 22/custom SSH ports.
+type SSHDetails struct {
+	ServerBanner    string   `json:"server_banner"`
+	KEXAlgorithms   []string `json:"kex_algorithms"`
+	HostKeyAlgs     []string `json:"host_key_algorithms"`
+	CiphersC2S      []string `json:"ciphers_c2s"`
+	CiphersS2C      []string `json:"ciphers_s2c"`
+	MACsC2S         []string `json:"macs_c2s"`
+	MACsS2C         []string `json:"macs_s2c"`
+	PQCKEXOffered   []string `json:"pqc_kex_offered"`
+	WeakAlgsOffered []string `json:"weak_algs_offered"`
+	HostKeyType     string   `json:"host_key_type,omitempty"`
+	HostKeySHA256   string   `json:"host_key_sha256,omitempty"`
+}
+
+// TransportProbe represents one TCP TLS, QUIC/HTTP/3, STARTTLS, or SSH handshake observation.
 type TransportProbe struct {
 	ID                  uuid.UUID          `json:"id"`
 	ScanRunID           uuid.UUID          `json:"scan_run_id"`
@@ -279,6 +379,7 @@ type TransportProbe struct {
 	Port                int                `json:"port"`
 	Reachable           bool               `json:"reachable"`
 	HandshakeMS         int                `json:"handshake_ms"`
+	STARTTLSSupported   bool               `json:"starttls_supported,omitempty"`
 	TLSVersion          string             `json:"tls_version"`
 	CipherSuite         string             `json:"cipher_suite"`
 	CipherAEADBits      int                `json:"cipher_aead_bits"`
@@ -290,11 +391,17 @@ type TransportProbe struct {
 	ECHAccepted         bool               `json:"ech_accepted"`
 	ServerSigScheme     string             `json:"server_sig_scheme"`
 	ServerSigIsPQC      bool               `json:"server_sig_is_pqc"`
-	ServerSigSource     string             `json:"server_sig_source"` // protocol_derived, observed
+	ServerSigSource     string             `json:"server_sig_source"`
 	OCSPStapled         bool               `json:"ocsp_stapled"`
 	OCSPStatus          string             `json:"ocsp_status"`
 	Trusted             bool               `json:"trusted"`
+	TrustSource         string             `json:"trust_source,omitempty"`
 	VerifyError         string             `json:"verify_error,omitempty"`
+	MTLSRequested       bool               `json:"mtls_requested"`
+	MTLSRequired        bool               `json:"mtls_required"`
+	MTLSAuthenticated   bool               `json:"mtls_authenticated"`
+	MTLSDetails         *MTLSDetails       `json:"mtls_details,omitempty"`
+	SSHDetails          *SSHDetails        `json:"ssh_details,omitempty"`
 	LeafCertSHA256      string             `json:"leaf_cert_sha256,omitempty"`
 	ChainSHA256Order    []string           `json:"chain_sha256_order,omitempty"`
 	ChainAnalysis       ChainAnalysis      `json:"chain_analysis"`
@@ -303,46 +410,49 @@ type TransportProbe struct {
 	ErrorMessage        string             `json:"error_message,omitempty"`
 	ProbedAt            time.Time          `json:"probed_at"`
 
-	// Hydrated certificates (in-memory / detail responses).
 	Certificates []CertificateRecord `json:"certificates,omitempty"`
 }
 
 // ConfidentialityAssessment evaluates Key Exchange & Traffic Encryption (HNDL plane).
 type ConfidentialityAssessment struct {
-	Status                ConfidentialityPQCStatus `json:"status"`
-	Score                 int                      `json:"score"` // 0-100
-	HNDLProtected         bool                     `json:"hndl_protected"`
-	TCPNegotiatedGroup    string                   `json:"tcp_negotiated_group,omitempty"`
-	QUICNegotiatedGroup   string                   `json:"quic_negotiated_group,omitempty"`
-	SupportedPQCGroups    []string                 `json:"supported_pqc_groups"`
-	SymmetricCipher       string                   `json:"symmetric_cipher,omitempty"`
-	SymmetricQuantumBits  int                      `json:"symmetric_quantum_bits"` // Effective bits under Grover (bits/2)
-	TLS13Supported        bool                     `json:"tls13_supported"`
-	QUICSupported         bool                     `json:"quic_supported"`
-	TransportParity       string                   `json:"transport_parity"` // PARITY, QUIC_AHEAD, TCP_AHEAD, SINGLE_TRANSPORT
-	HRRPenaltyDetected    bool                     `json:"hrr_penalty_detected"`
-	Findings              []string                 `json:"findings"`
-	Recommendations       []string                 `json:"recommendations"`
+	Status               ConfidentialityPQCStatus `json:"status"`
+	Score                int                      `json:"score"`
+	HNDLProtected        bool                     `json:"hndl_protected"`
+	TCPNegotiatedGroup   string                   `json:"tcp_negotiated_group,omitempty"`
+	QUICNegotiatedGroup  string                   `json:"quic_negotiated_group,omitempty"`
+	SupportedPQCGroups   []string                 `json:"supported_pqc_groups"`
+	SymmetricCipher      string                   `json:"symmetric_cipher,omitempty"`
+	SymmetricQuantumBits int                      `json:"symmetric_quantum_bits"`
+	TLS13Supported       bool                     `json:"tls13_supported"`
+	QUICSupported        bool                     `json:"quic_supported"`
+	TransportParity      string                   `json:"transport_parity"`
+	HRRPenaltyDetected   bool                     `json:"hrr_penalty_detected"`
+	Findings             []string                 `json:"findings"`
+	Recommendations      []string                 `json:"recommendations"`
 }
 
-// AuthenticationAssessment evaluates Server Handshake Signature & X.509 Chain (Identity plane).
+// AuthenticationAssessment evaluates Server Handshake Signature & X.509/SSH Identity plane.
 type AuthenticationAssessment struct {
-	Status                  AuthenticationPQCStatus `json:"status"`
-	Score                   int                     `json:"score"` // 0-100
-	QuantumResistantAuth    bool                    `json:"quantum_resistant_auth"`
-	ServerSignatureScheme   string                  `json:"server_signature_scheme,omitempty"`
-	LeafKeyAlgorithm        string                  `json:"leaf_key_algorithm,omitempty"`
-	LeafKeyBits             int                     `json:"leaf_key_bits"`
-	LeafSignatureAlgorithm  string                  `json:"leaf_signature_algorithm,omitempty"`
-	ChainFullyClassical     bool                    `json:"chain_fully_classical"`
-	ChainTrusted            bool                    `json:"chain_trusted"`
-	CTCompliant             bool                    `json:"ct_compliant"`
-	CTDistinctOperators     int                     `json:"ct_distinct_operators"`
-	CertLifetimeDays        int                     `json:"cert_lifetime_days"`
-	CABLifetimeStatus       string                  `json:"cab_lifetime_status"`
-	AgilityReadyFor2027     bool                    `json:"agility_ready_for_2027"` // <= 100 days
-	Findings                []string                `json:"findings"`
-	Recommendations         []string                `json:"recommendations"`
+	Status                 AuthenticationPQCStatus `json:"status"`
+	Score                  int                     `json:"score"`
+	QuantumResistantAuth   bool                    `json:"quantum_resistant_auth"`
+	ServerSignatureScheme  string                  `json:"server_signature_scheme,omitempty"`
+	LeafKeyAlgorithm       string                  `json:"leaf_key_algorithm,omitempty"`
+	LeafKeyBits            int                     `json:"leaf_key_bits"`
+	LeafSignatureAlgorithm string                  `json:"leaf_signature_algorithm,omitempty"`
+	ChainFullyClassical    bool                    `json:"chain_fully_classical"`
+	ChainTrusted           bool                    `json:"chain_trusted"`
+	TrustSource            string                  `json:"trust_source,omitempty"`
+	PrivatePKI             bool                    `json:"private_pki"`
+	CTNotApplicable        bool                    `json:"ct_not_applicable"`
+	CTCompliant            bool                    `json:"ct_compliant"`
+	CTDistinctOperators    int                     `json:"ct_distinct_operators"`
+	CertLifetimeDays       int                     `json:"cert_lifetime_days"`
+	CABLifetimeStatus      string                  `json:"cab_lifetime_status"`
+	AgilityReadyFor2027    bool                    `json:"agility_ready_for_2027"`
+	MTLSDetected           bool                    `json:"mtls_detected"`
+	Findings               []string                `json:"findings"`
+	Recommendations        []string                `json:"recommendations"`
 }
 
 // DualPlanePQCAssessment explicitly separates Confidentiality (HNDL) and Authentication (Identity).
@@ -354,32 +464,55 @@ type DualPlanePQCAssessment struct {
 	EvaluatedAt     time.Time                 `json:"evaluated_at"`
 }
 
-// ScanRun aggregates all TCP TLS and QUIC/HTTP/3 probes for one target scan execution.
+// AgilityDimension captures one scored pillar of enterprise crypto-agility.
+type AgilityDimension struct {
+	Name    string `json:"name"`
+	Score   int    `json:"score"`
+	Max     int    `json:"max"`
+	Status  string `json:"status"` // strong, moderate, weak
+	Summary string `json:"summary"`
+}
+
+// CryptoAgilityAssessment measures how rapidly and safely an endpoint can rotate keys,
+// CAs, and cryptographic algorithms (including PQC migration) without outages.
+type CryptoAgilityAssessment struct {
+	Score           int                `json:"score"` // 0-100
+	Grade           string             `json:"grade"` // A+, A, B, C, D, F
+	Summary         string             `json:"summary"`
+	Dimensions      []AgilityDimension `json:"dimensions"`
+	Blockers        []string           `json:"blockers,omitempty"`
+	Recommendations []string           `json:"recommendations,omitempty"`
+}
+
+// ScanRun aggregates all probes for one target scan execution.
 type ScanRun struct {
-	ID                         uuid.UUID              `json:"id"`
-	TargetID                   uuid.UUID              `json:"target_id"`
-	Hostname                   string                 `json:"hostname,omitempty"`
-	Port                       int                    `json:"port,omitempty"`
-	TriggerSource              string                 `json:"trigger_source"`
-	Status                     string                 `json:"status"`
-	StartedAt                  time.Time              `json:"started_at"`
-	CompletedAt                *time.Time             `json:"completed_at,omitempty"`
-	DurationMS                 int                    `json:"duration_ms"`
-	ResolvedIPs                []string               `json:"resolved_ips"`
-	AltSvcHeader               string                 `json:"alt_svc_header,omitempty"`
-	AltSvcQUICPort             int                    `json:"alt_svc_quic_port,omitempty"`
-	TCPReachable               bool                   `json:"tcp_reachable"`
-	QUICReachable              bool                   `json:"quic_reachable"`
-	TransportDivergence        bool                   `json:"transport_divergence"`
-	TransportDivergenceReasons []string               `json:"transport_divergence_reasons,omitempty"`
-	MultiIssuerDetected        bool                   `json:"multi_issuer_detected"`
-	ObservedIssuers            []string               `json:"observed_issuers"`
-	CTCompliant                bool                   `json:"ct_compliant"`
-	PQCAssessment              DualPlanePQCAssessment `json:"pqc_assessment"`
-	Probes                     []TransportProbe       `json:"probes"`
-	Certificates               []CertificateRecord    `json:"certificates,omitempty"`
-	DriftEvents                []DriftEvent           `json:"drift_events,omitempty"`
-	ErrorMessage               string                 `json:"error_message,omitempty"`
+	ID                         uuid.UUID               `json:"id"`
+	TargetID                   uuid.UUID               `json:"target_id"`
+	Hostname                   string                  `json:"hostname,omitempty"`
+	Port                       int                     `json:"port,omitempty"`
+	Exposure                   Exposure                `json:"exposure"`
+	Protocol                   Protocol                `json:"protocol"`
+	TriggerSource              string                  `json:"trigger_source"`
+	Status                     string                  `json:"status"`
+	StartedAt                  time.Time               `json:"started_at"`
+	CompletedAt                *time.Time              `json:"completed_at,omitempty"`
+	DurationMS                 int                     `json:"duration_ms"`
+	ResolvedIPs                []string                `json:"resolved_ips"`
+	AltSvcHeader               string                  `json:"alt_svc_header,omitempty"`
+	AltSvcQUICPort             int                     `json:"alt_svc_quic_port,omitempty"`
+	TCPReachable               bool                    `json:"tcp_reachable"`
+	QUICReachable              bool                    `json:"quic_reachable"`
+	TransportDivergence        bool                    `json:"transport_divergence"`
+	TransportDivergenceReasons []string                `json:"transport_divergence_reasons,omitempty"`
+	MultiIssuerDetected        bool                    `json:"multi_issuer_detected"`
+	ObservedIssuers            []string                `json:"observed_issuers"`
+	CTCompliant                bool                    `json:"ct_compliant"`
+	PQCAssessment              DualPlanePQCAssessment  `json:"pqc_assessment"`
+	AgilityAssessment          CryptoAgilityAssessment `json:"agility_assessment"`
+	Probes                     []TransportProbe        `json:"probes"`
+	Certificates               []CertificateRecord     `json:"certificates,omitempty"`
+	DriftEvents                []DriftEvent            `json:"drift_events,omitempty"`
+	ErrorMessage               string                  `json:"error_message,omitempty"`
 }
 
 // DriftEvent captures rotation, key reuse, multi-issuer, transport divergence, or PQC posture changes.
@@ -436,24 +569,67 @@ type ScanJob struct {
 	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
-// DashboardOverview summarizes fleet-wide cryptographic and PQC posture.
+// DiscoveredService represents a live port found during CIDR/subnet internal discovery.
+type DiscoveredService struct {
+	IP           string   `json:"ip"`
+	Hostname     string   `json:"hostname,omitempty"`
+	Port         int      `json:"port"`
+	Protocol     Protocol `json:"protocol"`
+	LatencyMS    int      `json:"latency_ms"`
+	Registered   bool     `json:"registered"`
+	TargetID     string   `json:"target_id,omitempty"`
+}
+
+// BlastRadiusGroup quantifies how many endpoints, teams, and critical assets depend on one CA or owner.
+type BlastRadiusGroup struct {
+	Key              string   `json:"key"`
+	TotalTargets     int      `json:"total_targets"`
+	CriticalTargets  int      `json:"critical_targets"`
+	InternalTargets  int      `json:"internal_targets"`
+	PublicTargets    int      `json:"public_targets"`
+	AvgAgilityScore  float64  `json:"avg_agility_score"`
+	AvgConfPQCScore  float64  `json:"avg_conf_pqc_score"`
+	OwnerTeams       []string `json:"owner_teams"`
+	Environments     []string `json:"environments"`
+	Protocols        []string `json:"protocols"`
+	SampleHostnames  []string `json:"sample_hostnames"`
+}
+
+// BlastRadiusReport aggregates CA, Owner Team, Environment, and Protocol dependency blast radius.
+type BlastRadiusReport struct {
+	GeneratedAt     time.Time          `json:"generated_at"`
+	TotalEndpoints  int                `json:"total_endpoints"`
+	InternalCount   int                `json:"internal_count"`
+	PublicCount     int                `json:"public_count"`
+	UnownedCount    int                `json:"unowned_count"`
+	ByIssuerCA      []BlastRadiusGroup `json:"by_issuer_ca"`
+	ByOwnerTeam     []BlastRadiusGroup `json:"by_owner_team"`
+	ByEnvironment   []BlastRadiusGroup `json:"by_environment"`
+	ByProtocol      []BlastRadiusGroup `json:"by_protocol"`
+}
+
+// DashboardOverview summarizes fleet-wide cryptographic, agility, and PQC posture.
 type DashboardOverview struct {
-	TotalTargets                 int            `json:"total_targets"`
-	TotalCertificates            int            `json:"total_certificates"`
-	TotalScans24h                int            `json:"total_scans_24h"`
-	UnacknowledgedDriftEvents    int            `json:"unacknowledged_drift_events"`
-	ExpiringWithin30Days         int            `json:"expiring_within_30_days"`
-	QUICEnabledTargets           int            `json:"quic_enabled_targets"`
-	HybridPQCCapableTargets      int            `json:"hybrid_pqc_capable_targets"`
-	TransportDivergenceCount     int            `json:"transport_divergence_count"`
-	MultiIssuerCount             int            `json:"multi_issuer_count"`
-	CTNonCompliantCount          int            `json:"ct_non_compliant_count"`
-	AvgConfidentialityPQCScore   float64        `json:"avg_confidentiality_pqc_score"`
-	AvgAuthenticationPQCScore    float64        `json:"avg_authentication_pqc_score"`
-	PostureBreakdown             map[string]int `json:"posture_breakdown"`
-	ConfidentialityBreakdown     map[string]int `json:"confidentiality_breakdown"`
-	AuthenticationBreakdown      map[string]int `json:"authentication_breakdown"`
-	IssuerDistribution           map[string]int `json:"issuer_distribution"`
-	KeyAlgorithmDistribution     map[string]int `json:"key_algorithm_distribution"`
-	RecentDriftEvents            []DriftEvent   `json:"recent_drift_events"`
+	TotalTargets               int            `json:"total_targets"`
+	InternalTargets            int            `json:"internal_targets"`
+	PublicTargets              int            `json:"public_targets"`
+	TotalCertificates          int            `json:"total_certificates"`
+	TotalScans24h              int            `json:"total_scans_24h"`
+	UnacknowledgedDriftEvents  int            `json:"unacknowledged_drift_events"`
+	ExpiringWithin30Days       int            `json:"expiring_within_30_days"`
+	QUICEnabledTargets         int            `json:"quic_enabled_targets"`
+	HybridPQCCapableTargets    int            `json:"hybrid_pqc_capable_targets"`
+	TransportDivergenceCount   int            `json:"transport_divergence_count"`
+	MultiIssuerCount           int            `json:"multi_issuer_count"`
+	CTNonCompliantCount        int            `json:"ct_non_compliant_count"`
+	AvgConfidentialityPQCScore float64        `json:"avg_confidentiality_pqc_score"`
+	AvgAuthenticationPQCScore  float64        `json:"avg_authentication_pqc_score"`
+	AvgCryptoAgilityScore      float64        `json:"avg_crypto_agility_score"`
+	PostureBreakdown           map[string]int `json:"posture_breakdown"`
+	ConfidentialityBreakdown   map[string]int `json:"confidentiality_breakdown"`
+	AuthenticationBreakdown    map[string]int `json:"authentication_breakdown"`
+	IssuerDistribution         map[string]int `json:"issuer_distribution"`
+	KeyAlgorithmDistribution   map[string]int `json:"key_algorithm_distribution"`
+	ProtocolDistribution       map[string]int `json:"protocol_distribution"`
+	RecentDriftEvents          []DriftEvent   `json:"recent_drift_events"`
 }

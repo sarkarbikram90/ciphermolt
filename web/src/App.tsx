@@ -1,17 +1,19 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
+  Building2,
   FileJson,
   GitCompare,
   Globe,
   KeyRound,
   LayoutDashboard,
+  Radar,
   Radio,
   Search,
   ShieldCheck,
   Zap,
 } from 'lucide-react';
-import type { DashboardOverview, ScanRun, Target } from './types';
+import type { DashboardOverview, Exposure, Protocol, ScanRun, Target } from './types';
 import { api } from './api/client';
 import { DashboardPage } from './pages/DashboardPage';
 import { TargetsPage } from './pages/TargetsPage';
@@ -20,8 +22,19 @@ import { CertificatesPage } from './pages/CertificatesPage';
 import { DriftPage } from './pages/DriftPage';
 import { CTMonitorPage } from './pages/CTMonitorPage';
 import { CBOMPage } from './pages/CBOMPage';
+import { EnterprisePKIPage } from './pages/EnterprisePKIPage';
+import { DiscoveryAndBlastRadiusPage } from './pages/DiscoveryAndBlastRadiusPage';
 
-type Tab = 'dashboard' | 'targets' | 'certificates' | 'drift' | 'ct' | 'cbom' | 'scan_detail';
+type Tab =
+  | 'dashboard'
+  | 'targets'
+  | 'discovery'
+  | 'enterprise_pki'
+  | 'certificates'
+  | 'drift'
+  | 'ct'
+  | 'cbom'
+  | 'scan_detail';
 
 export function App() {
   const [tab, setTab] = useState<Tab>('dashboard');
@@ -31,8 +44,10 @@ export function App() {
   const [loading, setLoading] = useState(true);
   const [sseLive, setSseLive] = useState(false);
 
-  // Instant dual-transport scan bar state
+  // Instant dual-transport / STARTTLS / SSH scan bar state
   const [instantHost, setInstantHost] = useState('');
+  const [instantExposure, setInstantExposure] = useState<Exposure>('public');
+  const [instantProtocol, setInstantProtocol] = useState<Protocol>('tls');
   const [instantDepth, setInstantDepth] = useState<'standard' | 'deep'>('standard');
   const [scanningInstant, setScanningInstant] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -58,7 +73,6 @@ export function App() {
     void refreshAll();
   }, [refreshAll]);
 
-  // Subscribe to PostgreSQL LISTEN/NOTIFY real-time SSE stream.
   useEffect(() => {
     const es = new EventSource(api.eventStreamURL());
     es.addEventListener('connected', () => setSseLive(true));
@@ -70,15 +84,29 @@ export function App() {
   }, [refreshAll]);
 
   const runInstantScan = async (hostOverride?: string) => {
-    const host = (hostOverride || instantHost).trim();
-    if (!host) return;
+    const raw = (hostOverride || instantHost).trim();
+    if (!raw) return;
+
+    let hostname = raw;
+    let port: number | undefined = undefined;
+    const colonIdx = raw.lastIndexOf(':');
+    if (colonIdx > 0 && !raw.includes(']')) {
+      const maybePort = Number(raw.slice(colonIdx + 1));
+      if (maybePort > 0 && maybePort <= 65535) {
+        hostname = raw.slice(0, colonIdx);
+        port = maybePort;
+      }
+    }
+
     setScanningInstant(true);
     try {
       const run = await api.instantScan({
-        hostname: host,
-        port: 443,
+        hostname,
+        port,
+        exposure: hostOverride ? 'public' : instantExposure,
+        protocol: hostOverride ? 'tls' : instantProtocol,
         enable_tcp: true,
-        enable_quic: true,
+        enable_quic: (hostOverride ? 'tls' : instantProtocol) === 'tls',
         probe_depth: instantDepth,
         sample_count: 1,
         save_target: true,
@@ -87,7 +115,9 @@ export function App() {
       setTab('scan_detail');
       setInstantHost('');
       await refreshAll();
-      showToast(`Scanned ${run.hostname} in ${run.duration_ms}ms — ${run.pqc_assessment.overall_posture}`);
+      showToast(
+        `Scanned ${run.hostname} (${run.protocol}) in ${run.duration_ms}ms — Agility ${run.agility_assessment?.grade || '-'}`,
+      );
     } catch (err) {
       showToast(`Scan failed: ${err instanceof Error ? err.message : 'unknown error'}`);
     } finally {
@@ -109,6 +139,8 @@ export function App() {
   const navItems: { id: Tab; label: string; icon: React.ReactNode; badge?: number }[] = [
     { id: 'dashboard', label: 'Overview', icon: <LayoutDashboard className="h-4 w-4" /> },
     { id: 'targets', label: 'Endpoints', icon: <Globe className="h-4 w-4" />, badge: targets.length },
+    { id: 'discovery', label: 'Discovery & Blast Radius', icon: <Radar className="h-4 w-4" /> },
+    { id: 'enterprise_pki', label: 'Enterprise PKI & Guardrails', icon: <Building2 className="h-4 w-4" /> },
     { id: 'certificates', label: 'Certificates', icon: <KeyRound className="h-4 w-4" />, badge: overview?.total_certificates },
     { id: 'drift', label: 'Drift & Rotation', icon: <GitCompare className="h-4 w-4" />, badge: overview?.unacknowledged_drift_events },
     { id: 'ct', label: 'CT Monitor', icon: <Activity className="h-4 w-4" /> },
@@ -126,7 +158,7 @@ export function App() {
           <div>
             <div className="text-sm font-bold tracking-tight text-white">Keypath Discovery</div>
             <div className="text-[10px] font-medium uppercase tracking-widest text-cyan-400">
-              TLS · QUIC · PQC · CBOM
+              TLS · QUIC · PKI · Agility
             </div>
           </div>
         </div>
@@ -167,14 +199,14 @@ export function App() {
           </div>
           <div className="flex items-center gap-1.5 text-slate-500">
             <Radio className="h-3.5 w-3.5 text-violet-400" />
-            TCP TLS 1.3 + QUIC/HTTP/3
+            TLS · QUIC · STARTTLS · SSH
           </div>
         </div>
       </aside>
 
       {/* Main Content */}
       <div className="flex flex-1 flex-col min-w-0">
-        {/* Top Instant Dual-Transport Scan Bar */}
+        {/* Top Instant Multi-Protocol Scan Bar */}
         <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-slate-950/90 px-4 py-3 backdrop-blur-md sm:px-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <form
@@ -182,18 +214,38 @@ export function App() {
                 e.preventDefault();
                 void runInstantScan();
               }}
-              className="flex flex-1 max-w-2xl items-center gap-2"
+              className="flex flex-1 flex-wrap max-w-4xl items-center gap-2"
             >
-              <div className="relative flex-1">
+              <div className="relative flex-1 min-w-[220px]">
                 <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-500" />
                 <input
                   type="text"
-                  placeholder="Instant dual-transport scan (e.g. www.amazon.in, cloudflare.com)…"
+                  placeholder="Scan host[:port] (e.g. www.amazon.in, db.internal:5432, bastion:22)…"
                   value={instantHost}
                   onChange={(e) => setInstantHost(e.target.value)}
                   className="w-full rounded-lg border border-slate-700 bg-slate-900 py-2 pl-9 pr-3 font-mono text-xs text-white placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
                 />
               </div>
+              <select
+                value={instantExposure}
+                onChange={(e) => setInstantExposure(e.target.value as Exposure)}
+                className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-xs text-slate-200"
+              >
+                <option value="public">Public</option>
+                <option value="internal">Internal PKI</option>
+              </select>
+              <select
+                value={instantProtocol}
+                onChange={(e) => setInstantProtocol(e.target.value as Protocol)}
+                className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-xs text-slate-200"
+              >
+                <option value="tls">TLS / QUIC</option>
+                <option value="postgres">PostgreSQL</option>
+                <option value="ldap">LDAP</option>
+                <option value="smtp">SMTP</option>
+                <option value="mysql">MySQL</option>
+                <option value="ssh">SSH-2.0</option>
+              </select>
               <select
                 value={instantDepth}
                 onChange={(e) => setInstantDepth(e.target.value as 'standard' | 'deep')}
@@ -208,7 +260,7 @@ export function App() {
                 className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-cyan-500 to-teal-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:from-cyan-400 hover:to-teal-300 disabled:opacity-50"
               >
                 <Zap className={`h-3.5 w-3.5 ${scanningInstant ? 'animate-pulse' : ''}`} />
-                {scanningInstant ? 'Probing TCP+QUIC…' : 'Probe Now'}
+                {scanningInstant ? 'Probing…' : 'Probe Now'}
               </button>
             </form>
 
@@ -257,12 +309,14 @@ export function App() {
               onOpenScanByID={openScanByID}
             />
           )}
+          {tab === 'discovery' && <DiscoveryAndBlastRadiusPage onTargetsUpdated={refreshAll} />}
+          {tab === 'enterprise_pki' && <EnterprisePKIPage />}
           {tab === 'scan_detail' && activeScan && (
             <ScanDetailPage run={activeScan} onBack={() => setTab('targets')} />
           )}
           {tab === 'certificates' && <CertificatesPage />}
           {tab === 'drift' && <DriftPage onAckChange={refreshAll} />}
-          {tab === 'ct' && <CTMonitorPage targets={targets} />}
+          {tab === 'ct' && <CTMonitorPage targets={targets.filter((t) => t.exposure !== 'internal')} />}
           {tab === 'cbom' && <CBOMPage />}
         </main>
       </div>

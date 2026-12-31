@@ -211,7 +211,8 @@ func (r *Runner) runEndpointScan(ctx context.Context, targetID uuid.UUID, trigge
 		r.logger.Warn("unable to fetch previous scan run for drift comparison", "target", target.Hostname, "err", err)
 	}
 
-	run := r.engine.ScanTarget(ctx, target, trigger, prevRun)
+	pctx := r.resolveProbeContext(ctx, target)
+	run := r.engine.ScanTargetWithContext(ctx, target, "worker", prevRun, pctx)
 
 	// Record probe & posture telemetry.
 	for _, p := range run.Probes {
@@ -226,23 +227,49 @@ func (r *Runner) runEndpointScan(ctx context.Context, targetID uuid.UUID, trigge
 		return fmt.Errorf("persist scan run: %w", err)
 	}
 
-	// If CT monitoring is enabled and stale (> 12h or never run), enqueue an async CT sync.
-	if target.EnableCT && (target.LastCTSyncAt == nil || time.Since(*target.LastCTSyncAt) > 12*time.Hour) {
+	// Only query public CT logs for public-facing targets — NEVER leak internal hostnames to crt.sh.
+	if target.Exposure != domain.ExposureInternal && target.EnableCT && (target.LastCTSyncAt == nil || time.Since(*target.LastCTSyncAt) > 12*time.Hour) {
 		_, _ = r.repo.EnqueueJob(ctx, target.ID, domain.JobTypeCTSync, -1)
 	}
 
 	r.logger.Info("endpoint scan completed",
 		"target", target.Hostname,
+		"exposure", target.Exposure,
+		"protocol", target.Protocol,
 		"scan_id", run.ID,
 		"tcp", run.TCPReachable,
 		"quic", run.QUICReachable,
 		"posture", run.PQCAssessment.OverallPosture,
+		"agility_score", run.AgilityAssessment.Score,
 		"conf_score", run.PQCAssessment.Confidentiality.Score,
 		"auth_score", run.PQCAssessment.Authentication.Score,
 		"drift_events", len(run.DriftEvents),
 		"duration_ms", run.DurationMS,
 	)
 	return nil
+}
+
+func (r *Runner) resolveProbeContext(ctx context.Context, target domain.Target) scanner.ProbeContext {
+	pctx := scanner.ProbeContext{Exposure: target.Exposure}
+	if target.CABundleID != nil {
+		if bundle, err := r.repo.GetCABundle(ctx, *target.CABundleID); err == nil {
+			if pool, _, _, err := scanner.ParseCABundlePEM(bundle.PEMBundle); err == nil {
+				pctx.CustomRoots = pool
+				pctx.CABundleName = bundle.Name
+			}
+		}
+	}
+	if target.MTLSProfileID != nil {
+		if prof, err := r.repo.GetMTLSProfile(ctx, *target.MTLSProfileID); err == nil {
+			if cert, _, _, _, err := scanner.LoadMTLSClientCert(prof.CertSource, prof.KeySource); err == nil {
+				pctx.ClientCert = &cert
+				pctx.MTLSProfileName = prof.Name
+			} else {
+				r.logger.Warn("failed to load mTLS client certificate", "profile", prof.Name, "err", err)
+			}
+		}
+	}
+	return pctx
 }
 
 func (r *Runner) runCTSync(ctx context.Context, targetID uuid.UUID) error {
@@ -252,6 +279,10 @@ func (r *Runner) runCTSync(ctx context.Context, targetID uuid.UUID) error {
 			return nil
 		}
 		return err
+	}
+	if target.Exposure == domain.ExposureInternal {
+		r.logger.Info("skipping public CT sync for internal target to prevent hostname leakage", "target", target.Hostname)
+		return nil
 	}
 
 	entries, err := r.ctMonitor.QueryDomain(ctx, target, 100)

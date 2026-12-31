@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/sarkarbikram90/keypath-discovery/internal/domain"
+	"github.com/sarkarbikram90/keypath-discovery/internal/scanner"
 	"github.com/sarkarbikram90/keypath-discovery/migrations"
 )
 
@@ -59,9 +60,10 @@ func NewPostgresStore(ctx context.Context, dbURL string, minConns, maxConns int3
 }
 
 func (s *PostgresStore) Migrate(ctx context.Context) error {
-	_, err := s.pool.Exec(ctx, migrations.InitSQL)
-	if err != nil {
-		return fmt.Errorf("apply postgres schema: %w", err)
+	for idx, sqlStmt := range migrations.All() {
+		if _, err := s.pool.Exec(ctx, sqlStmt); err != nil {
+			return fmt.Errorf("apply postgres migration #%d: %w", idx+1, err)
+		}
 	}
 	return nil
 }
@@ -75,15 +77,180 @@ func (s *PostgresStore) Close() {
 }
 
 // ---------------------------------------------------------------------------
+// Enterprise Private PKI CA Bundles
+// ---------------------------------------------------------------------------
+
+func (s *PostgresStore) CreateCABundle(ctx context.Context, b domain.CABundle) (domain.CABundle, error) {
+	if b.ID == uuid.Nil {
+		b.ID = uuid.New()
+	}
+	now := time.Now().UTC()
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO ca_bundles (id, name, description, pem_bundle, cert_count, subjects, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+		RETURNING id, name, description, pem_bundle, cert_count, subjects, created_at, updated_at
+	`, b.ID, strings.TrimSpace(b.Name), b.Description, b.PEMBundle, b.CertCount, nonNilStrSlice(b.Subjects), now).Scan(
+		&b.ID, &b.Name, &b.Description, &b.PEMBundle, &b.CertCount, &b.Subjects, &b.CreatedAt, &b.UpdatedAt,
+	)
+	return b, err
+}
+
+func (s *PostgresStore) GetCABundle(ctx context.Context, id uuid.UUID) (domain.CABundle, error) {
+	var b domain.CABundle
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, name, description, pem_bundle, cert_count, subjects, created_at, updated_at
+		FROM ca_bundles WHERE id = $1
+	`, id).Scan(&b.ID, &b.Name, &b.Description, &b.PEMBundle, &b.CertCount, &b.Subjects, &b.CreatedAt, &b.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.CABundle{}, ErrNotFound
+	}
+	return b, err
+}
+
+func (s *PostgresStore) ListCABundles(ctx context.Context) ([]domain.CABundle, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, name, description, cert_count, subjects, created_at, updated_at
+		FROM ca_bundles ORDER BY name ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.CABundle
+	for rows.Next() {
+		var b domain.CABundle
+		if err := rows.Scan(&b.ID, &b.Name, &b.Description, &b.CertCount, &b.Subjects, &b.CreatedAt, &b.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	if out == nil {
+		out = []domain.CABundle{}
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) DeleteCABundle(ctx context.Context, id uuid.UUID) error {
+	ct, err := s.pool.Exec(ctx, `DELETE FROM ca_bundles WHERE id = $1`, id)
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Secret mTLS Profiles
+// ---------------------------------------------------------------------------
+
+func (s *PostgresStore) CreateMTLSProfile(ctx context.Context, p domain.MTLSProfile) (domain.MTLSProfile, error) {
+	if p.ID == uuid.Nil {
+		p.ID = uuid.New()
+	}
+	now := time.Now().UTC()
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO mtls_profiles (id, name, description, cert_source, key_source, subject_cn, issuer_cn, not_after, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9)
+		RETURNING id, name, description, cert_source, key_source, subject_cn, issuer_cn, not_after, created_at, updated_at
+	`, p.ID, strings.TrimSpace(p.Name), p.Description, p.CertSource, p.KeySource, p.SubjectCN, p.IssuerCN, p.NotAfter, now).Scan(
+		&p.ID, &p.Name, &p.Description, &p.CertSource, &p.KeySource, &p.SubjectCN, &p.IssuerCN, &p.NotAfter, &p.CreatedAt, &p.UpdatedAt,
+	)
+	p.KeySourceID = scanner.RedactSource(p.KeySource)
+	return p, err
+}
+
+func (s *PostgresStore) GetMTLSProfile(ctx context.Context, id uuid.UUID) (domain.MTLSProfile, error) {
+	var p domain.MTLSProfile
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, name, description, cert_source, key_source, subject_cn, issuer_cn, not_after, created_at, updated_at
+		FROM mtls_profiles WHERE id = $1
+	`, id).Scan(&p.ID, &p.Name, &p.Description, &p.CertSource, &p.KeySource, &p.SubjectCN, &p.IssuerCN, &p.NotAfter, &p.CreatedAt, &p.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.MTLSProfile{}, ErrNotFound
+	}
+	p.KeySourceID = scanner.RedactSource(p.KeySource)
+	return p, err
+}
+
+func (s *PostgresStore) ListMTLSProfiles(ctx context.Context) ([]domain.MTLSProfile, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, name, description, cert_source, key_source, subject_cn, issuer_cn, not_after, created_at, updated_at
+		FROM mtls_profiles ORDER BY name ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.MTLSProfile
+	for rows.Next() {
+		var p domain.MTLSProfile
+		if err := rows.Scan(&p.ID, &p.Name, &p.Description, &p.CertSource, &p.KeySource, &p.SubjectCN, &p.IssuerCN, &p.NotAfter, &p.CreatedAt, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		p.KeySourceID = scanner.RedactSource(p.KeySource)
+		out = append(out, p)
+	}
+	if out == nil {
+		out = []domain.MTLSProfile{}
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) DeleteMTLSProfile(ctx context.Context, id uuid.UUID) error {
+	ct, err := s.pool.Exec(ctx, `DELETE FROM mtls_profiles WHERE id = $1`, id)
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
 // Targets
 // ---------------------------------------------------------------------------
 
-func (s *PostgresStore) CreateTarget(ctx context.Context, t domain.Target) (domain.Target, error) {
+const targetCols = `
+	id, hostname, port, sni, exposure, protocol, ca_bundle_id, mtls_profile_id,
+	owner_team, environment, criticality, tags, expected_issuers,
+	enable_tcp, enable_quic, enable_ct, probe_depth, sample_count,
+	scan_interval_seconds, next_scan_at, last_scan_at, last_ct_sync_at,
+	enabled, created_at, updated_at
+`
+
+func scanTargetRow(row pgx.Row) (domain.Target, error) {
+	var t domain.Target
+	err := row.Scan(
+		&t.ID, &t.Hostname, &t.Port, &t.SNI, &t.Exposure, &t.Protocol, &t.CABundleID, &t.MTLSProfileID,
+		&t.OwnerTeam, &t.Environment, &t.Criticality, &t.Tags, &t.ExpectedIssuers,
+		&t.EnableTCP, &t.EnableQUIC, &t.EnableCT, &t.ProbeDepth, &t.SampleCount,
+		&t.ScanIntervalSeconds, &t.NextScanAt, &t.LastScanAt, &t.LastCTSyncAt,
+		&t.Enabled, &t.CreatedAt, &t.UpdatedAt,
+	)
+	return t, err
+}
+
+func normalizeTargetDefaults(t *domain.Target) {
 	if t.ID == uuid.Nil {
 		t.ID = uuid.New()
 	}
+	if t.Exposure == "" {
+		t.Exposure = domain.ExposurePublic
+	}
+	if t.Protocol == "" {
+		t.Protocol = domain.ProtocolTLS
+	}
 	if t.Port <= 0 {
 		t.Port = 443
+	}
+	if t.Environment == "" {
+		t.Environment = "production"
+	}
+	if t.Criticality == "" {
+		t.Criticality = domain.CriticalityMedium
 	}
 	if t.ProbeDepth == "" {
 		t.ProbeDepth = domain.ProbeDepthStandard
@@ -100,56 +267,43 @@ func (s *PostgresStore) CreateTarget(ctx context.Context, t domain.Target) (doma
 	if t.ExpectedIssuers == nil {
 		t.ExpectedIssuers = []string{}
 	}
+	if t.Exposure == domain.ExposureInternal {
+		t.EnableCT = false
+	}
+}
+
+func (s *PostgresStore) CreateTarget(ctx context.Context, t domain.Target) (domain.Target, error) {
+	normalizeTargetDefaults(&t)
 	now := time.Now().UTC()
 	if t.NextScanAt.IsZero() {
 		t.NextScanAt = now
 	}
 
-	err := s.pool.QueryRow(ctx, `
+	row := s.pool.QueryRow(ctx, `
 		INSERT INTO targets (
-			id, hostname, port, sni, tags, expected_issuers,
+			id, hostname, port, sni, exposure, protocol, ca_bundle_id, mtls_profile_id,
+			owner_team, environment, criticality, tags, expected_issuers,
 			enable_tcp, enable_quic, enable_ct, probe_depth, sample_count,
 			scan_interval_seconds, next_scan_at, enabled, created_at, updated_at
 		) VALUES (
-			$1, $2, $3, $4, $5, $6,
-			$7, $8, $9, $10, $11,
-			$12, $13, $14, $15, $15
+			$1,$2,$3,$4,$5,$6,$7,$8,
+			$9,$10,$11,$12,$13,
+			$14,$15,$16,$17,$18,
+			$19,$20,$21,$22,$22
 		)
-		RETURNING id, hostname, port, sni, tags, expected_issuers,
-			enable_tcp, enable_quic, enable_ct, probe_depth, sample_count,
-			scan_interval_seconds, next_scan_at, last_scan_at, last_ct_sync_at,
-			enabled, created_at, updated_at
-	`,
+		RETURNING `+targetCols,
 		t.ID, strings.ToLower(strings.TrimSpace(t.Hostname)), t.Port, strings.ToLower(strings.TrimSpace(t.SNI)),
+		string(t.Exposure), string(t.Protocol), t.CABundleID, t.MTLSProfileID,
+		strings.TrimSpace(t.OwnerTeam), strings.TrimSpace(t.Environment), string(t.Criticality),
 		t.Tags, t.ExpectedIssuers,
 		t.EnableTCP, t.EnableQUIC, t.EnableCT, string(t.ProbeDepth), t.SampleCount,
 		t.ScanIntervalSeconds, t.NextScanAt, t.Enabled, now,
-	).Scan(
-		&t.ID, &t.Hostname, &t.Port, &t.SNI, &t.Tags, &t.ExpectedIssuers,
-		&t.EnableTCP, &t.EnableQUIC, &t.EnableCT, &t.ProbeDepth, &t.SampleCount,
-		&t.ScanIntervalSeconds, &t.NextScanAt, &t.LastScanAt, &t.LastCTSyncAt,
-		&t.Enabled, &t.CreatedAt, &t.UpdatedAt,
 	)
-	if err != nil {
-		return domain.Target{}, err
-	}
-	return t, nil
+	return scanTargetRow(row)
 }
 
 func (s *PostgresStore) GetTarget(ctx context.Context, id uuid.UUID) (domain.Target, error) {
-	var t domain.Target
-	err := s.pool.QueryRow(ctx, `
-		SELECT id, hostname, port, sni, tags, expected_issuers,
-			enable_tcp, enable_quic, enable_ct, probe_depth, sample_count,
-			scan_interval_seconds, next_scan_at, last_scan_at, last_ct_sync_at,
-			enabled, created_at, updated_at
-		FROM targets WHERE id = $1
-	`, id).Scan(
-		&t.ID, &t.Hostname, &t.Port, &t.SNI, &t.Tags, &t.ExpectedIssuers,
-		&t.EnableTCP, &t.EnableQUIC, &t.EnableCT, &t.ProbeDepth, &t.SampleCount,
-		&t.ScanIntervalSeconds, &t.NextScanAt, &t.LastScanAt, &t.LastCTSyncAt,
-		&t.Enabled, &t.CreatedAt, &t.UpdatedAt,
-	)
+	t, err := scanTargetRow(s.pool.QueryRow(ctx, `SELECT `+targetCols+` FROM targets WHERE id = $1`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.Target{}, ErrNotFound
 	}
@@ -163,20 +317,10 @@ func (s *PostgresStore) GetTarget(ctx context.Context, id uuid.UUID) (domain.Tar
 }
 
 func (s *PostgresStore) GetTargetByHostPort(ctx context.Context, hostname string, port int, sni string) (domain.Target, error) {
-	var t domain.Target
-	err := s.pool.QueryRow(ctx, `
-		SELECT id, hostname, port, sni, tags, expected_issuers,
-			enable_tcp, enable_quic, enable_ct, probe_depth, sample_count,
-			scan_interval_seconds, next_scan_at, last_scan_at, last_ct_sync_at,
-			enabled, created_at, updated_at
-		FROM targets
-		WHERE hostname = $1 AND port = $2 AND sni = $3
-	`, strings.ToLower(strings.TrimSpace(hostname)), port, strings.ToLower(strings.TrimSpace(sni))).Scan(
-		&t.ID, &t.Hostname, &t.Port, &t.SNI, &t.Tags, &t.ExpectedIssuers,
-		&t.EnableTCP, &t.EnableQUIC, &t.EnableCT, &t.ProbeDepth, &t.SampleCount,
-		&t.ScanIntervalSeconds, &t.NextScanAt, &t.LastScanAt, &t.LastCTSyncAt,
-		&t.Enabled, &t.CreatedAt, &t.UpdatedAt,
-	)
+	t, err := scanTargetRow(s.pool.QueryRow(ctx,
+		`SELECT `+targetCols+` FROM targets WHERE hostname = $1 AND port = $2 AND sni = $3`,
+		strings.ToLower(strings.TrimSpace(hostname)), port, strings.ToLower(strings.TrimSpace(sni)),
+	))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.Target{}, ErrNotFound
 	}
@@ -184,14 +328,7 @@ func (s *PostgresStore) GetTargetByHostPort(ctx context.Context, hostname string
 }
 
 func (s *PostgresStore) ListTargets(ctx context.Context) ([]domain.Target, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, hostname, port, sni, tags, expected_issuers,
-			enable_tcp, enable_quic, enable_ct, probe_depth, sample_count,
-			scan_interval_seconds, next_scan_at, last_scan_at, last_ct_sync_at,
-			enabled, created_at, updated_at
-		FROM targets
-		ORDER BY created_at DESC
-	`)
+	rows, err := s.pool.Query(ctx, `SELECT `+targetCols+` FROM targets ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -199,13 +336,8 @@ func (s *PostgresStore) ListTargets(ctx context.Context) ([]domain.Target, error
 
 	var targets []domain.Target
 	for rows.Next() {
-		var t domain.Target
-		if err := rows.Scan(
-			&t.ID, &t.Hostname, &t.Port, &t.SNI, &t.Tags, &t.ExpectedIssuers,
-			&t.EnableTCP, &t.EnableQUIC, &t.EnableCT, &t.ProbeDepth, &t.SampleCount,
-			&t.ScanIntervalSeconds, &t.NextScanAt, &t.LastScanAt, &t.LastCTSyncAt,
-			&t.Enabled, &t.CreatedAt, &t.UpdatedAt,
-		); err != nil {
+		t, err := scanTargetRow(rows)
+		if err != nil {
 			return nil, err
 		}
 		targets = append(targets, t)
@@ -214,7 +346,6 @@ func (s *PostgresStore) ListTargets(ctx context.Context) ([]domain.Target, error
 		return nil, err
 	}
 
-	// Hydrate latest scan summary for each target.
 	for i := range targets {
 		if summary, err := s.getLatestSummary(ctx, targets[i].ID); err == nil {
 			targets[i].LatestScan = summary
@@ -227,43 +358,39 @@ func (s *PostgresStore) ListTargets(ctx context.Context) ([]domain.Target, error
 }
 
 func (s *PostgresStore) UpdateTarget(ctx context.Context, t domain.Target) (domain.Target, error) {
-	if t.Tags == nil {
-		t.Tags = []string{}
-	}
-	if t.ExpectedIssuers == nil {
-		t.ExpectedIssuers = []string{}
-	}
-	err := s.pool.QueryRow(ctx, `
+	normalizeTargetDefaults(&t)
+	row := s.pool.QueryRow(ctx, `
 		UPDATE targets SET
-			tags = $2,
-			expected_issuers = $3,
-			enable_tcp = $4,
-			enable_quic = $5,
-			enable_ct = $6,
-			probe_depth = $7,
-			sample_count = $8,
-			scan_interval_seconds = $9,
-			enabled = $10,
+			exposure = $2,
+			protocol = $3,
+			ca_bundle_id = $4,
+			mtls_profile_id = $5,
+			owner_team = $6,
+			environment = $7,
+			criticality = $8,
+			tags = $9,
+			expected_issuers = $10,
+			enable_tcp = $11,
+			enable_quic = $12,
+			enable_ct = $13,
+			probe_depth = $14,
+			sample_count = $15,
+			scan_interval_seconds = $16,
+			enabled = $17,
 			updated_at = NOW()
 		WHERE id = $1
-		RETURNING id, hostname, port, sni, tags, expected_issuers,
-			enable_tcp, enable_quic, enable_ct, probe_depth, sample_count,
-			scan_interval_seconds, next_scan_at, last_scan_at, last_ct_sync_at,
-			enabled, created_at, updated_at
-	`,
-		t.ID, t.Tags, t.ExpectedIssuers,
+		RETURNING `+targetCols,
+		t.ID, string(t.Exposure), string(t.Protocol), t.CABundleID, t.MTLSProfileID,
+		strings.TrimSpace(t.OwnerTeam), strings.TrimSpace(t.Environment), string(t.Criticality),
+		t.Tags, t.ExpectedIssuers,
 		t.EnableTCP, t.EnableQUIC, t.EnableCT, string(t.ProbeDepth), t.SampleCount,
 		t.ScanIntervalSeconds, t.Enabled,
-	).Scan(
-		&t.ID, &t.Hostname, &t.Port, &t.SNI, &t.Tags, &t.ExpectedIssuers,
-		&t.EnableTCP, &t.EnableQUIC, &t.EnableCT, &t.ProbeDepth, &t.SampleCount,
-		&t.ScanIntervalSeconds, &t.NextScanAt, &t.LastScanAt, &t.LastCTSyncAt,
-		&t.Enabled, &t.CreatedAt, &t.UpdatedAt,
 	)
+	updated, err := scanTargetRow(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.Target{}, ErrNotFound
 	}
-	return t, err
+	return updated, err
 }
 
 func (s *PostgresStore) DeleteTarget(ctx context.Context, id uuid.UUID) error {
@@ -284,6 +411,7 @@ func (s *PostgresStore) getLatestSummary(ctx context.Context, targetID uuid.UUID
 		SELECT id, started_at, completed_at, tcp_reachable, quic_reachable,
 			transport_divergence, multi_issuer_detected, ct_compliant,
 			conf_pqc_status, conf_pqc_score, auth_pqc_status, auth_pqc_score,
+			agility_score, agility_grade,
 			overall_pqc_posture, observed_issuers, pqc_assessment_json
 		FROM scan_runs
 		WHERE target_id = $1
@@ -293,6 +421,7 @@ func (s *PostgresStore) getLatestSummary(ctx context.Context, targetID uuid.UUID
 		&sum.ScanRunID, &sum.StartedAt, &sum.CompletedAt, &sum.TCPReachable, &sum.QUICReachable,
 		&sum.TransportDivergence, &sum.MultiIssuerDetected, &sum.CTCompliant,
 		&sum.ConfPQCStatus, &sum.ConfPQCScore, &sum.AuthPQCStatus, &sum.AuthPQCScore,
+		&sum.AgilityScore, &sum.AgilityGrade,
 		&sum.OverallPQCPosture, &sum.ObservedIssuers, &pqcJSON,
 	)
 	if err != nil {
@@ -306,7 +435,6 @@ func (s *PostgresStore) getLatestSummary(ctx context.Context, targetID uuid.UUID
 			sum.PrimaryKEX = pqc.Confidentiality.TCPNegotiatedGroup
 		}
 	}
-	// Fetch leaf expiry if present.
 	var leafNotAfter *time.Time
 	_ = s.pool.QueryRow(ctx, `
 		SELECT c.not_after
@@ -331,52 +459,65 @@ func (s *PostgresStore) SaveScanRun(ctx context.Context, run *domain.ScanRun) er
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// 1. Upsert all content-addressed certificates first so FKs resolve cleanly.
 	for _, cert := range run.Certificates {
 		if err := upsertCertificateTx(ctx, tx, cert); err != nil {
 			return fmt.Errorf("upsert cert %s: %w", cert.CertSHA256, err)
 		}
 	}
 
-	// 2. Insert scan_run row (triggers PG NOTIFY keypath_events).
 	pqcJSON, err := json.Marshal(run.PQCAssessment)
 	if err != nil {
 		return fmt.Errorf("marshal pqc assessment: %w", err)
 	}
+	agilityJSON, err := json.Marshal(run.AgilityAssessment)
+	if err != nil {
+		return fmt.Errorf("marshal agility assessment: %w", err)
+	}
+
 	_, err = tx.Exec(ctx, `
 		INSERT INTO scan_runs (
-			id, target_id, trigger_source, status, started_at, completed_at, duration_ms,
+			id, target_id, exposure, protocol, trigger_source, status, started_at, completed_at, duration_ms,
 			resolved_ips, alt_svc_header, alt_svc_quic_port,
 			tcp_reachable, quic_reachable, transport_divergence, transport_divergence_reasons,
 			multi_issuer_detected, observed_issuers, ct_compliant,
 			conf_pqc_status, conf_pqc_score, auth_pqc_status, auth_pqc_score,
+			agility_score, agility_grade, agility_assessment_json,
 			overall_pqc_posture, pqc_assessment_json, error_message
 		) VALUES (
-			$1, $2, $3, $4, $5, $6, $7,
-			$8, $9, $10,
-			$11, $12, $13, $14,
-			$15, $16, $17,
-			$18, $19, $20, $21,
-			$22, $23, $24
+			$1,$2,$3,$4,$5,$6,$7,$8,$9,
+			$10,$11,$12,
+			$13,$14,$15,$16,
+			$17,$18,$19,
+			$20,$21,$22,$23,
+			$24,$25,$26,
+			$27,$28,$29
 		)
 	`,
-		run.ID, run.TargetID, run.TriggerSource, run.Status, run.StartedAt, run.CompletedAt, run.DurationMS,
+		run.ID, run.TargetID, string(run.Exposure), string(run.Protocol), run.TriggerSource, run.Status, run.StartedAt, run.CompletedAt, run.DurationMS,
 		nonNilStrSlice(run.ResolvedIPs), run.AltSvcHeader, run.AltSvcQUICPort,
 		run.TCPReachable, run.QUICReachable, run.TransportDivergence, nonNilStrSlice(run.TransportDivergenceReasons),
 		run.MultiIssuerDetected, nonNilStrSlice(run.ObservedIssuers), run.CTCompliant,
 		string(run.PQCAssessment.Confidentiality.Status), run.PQCAssessment.Confidentiality.Score,
 		string(run.PQCAssessment.Authentication.Status), run.PQCAssessment.Authentication.Score,
+		run.AgilityAssessment.Score, run.AgilityAssessment.Grade, agilityJSON,
 		string(run.PQCAssessment.OverallPosture), pqcJSON, run.ErrorMessage,
 	)
 	if err != nil {
 		return fmt.Errorf("insert scan_run: %w", err)
 	}
 
-	// 3. Insert transport probes and normalized SCT records.
 	for _, p := range run.Probes {
 		chainJSON, _ := json.Marshal(p.ChainAnalysis)
 		groupsJSON, _ := json.Marshal(p.SupportedGroups)
 		sctsJSON, _ := json.Marshal(p.SCTs)
+		mtlsJSON := []byte("{}")
+		if p.MTLSDetails != nil {
+			mtlsJSON, _ = json.Marshal(p.MTLSDetails)
+		}
+		sshJSON := []byte("{}")
+		if p.SSHDetails != nil {
+			sshJSON, _ = json.Marshal(p.SSHDetails)
+		}
 
 		var leafRef *string
 		if p.LeafCertSHA256 != "" {
@@ -387,30 +528,33 @@ func (s *PostgresStore) SaveScanRun(ctx context.Context, run *domain.ScanRun) er
 		_, err = tx.Exec(ctx, `
 			INSERT INTO transport_probes (
 				id, scan_run_id, target_id, transport, probe_profile, remote_ip, port,
-				reachable, handshake_ms, tls_version, cipher_suite, cipher_aead_bits,
+				reachable, handshake_ms, starttls_supported, tls_version, cipher_suite, cipher_aead_bits,
 				key_exchange_group, key_exchange_is_pqc, key_exchange_is_hybrid,
 				negotiated_alpn, hello_retry_request, ech_accepted,
 				server_sig_scheme, server_sig_is_pqc, server_sig_source,
-				ocsp_stapled, ocsp_status, trusted, verify_error,
+				ocsp_stapled, ocsp_status, trusted, trust_source, verify_error,
+				mtls_requested, mtls_required, mtls_authenticated, mtls_details_json, ssh_details_json,
 				leaf_cert_sha256, chain_sha256_order, chain_analysis_json,
 				supported_groups_json, scts_json, error_message, probed_at
 			) VALUES (
-				$1, $2, $3, $4, $5, $6, $7,
-				$8, $9, $10, $11, $12,
-				$13, $14, $15,
-				$16, $17, $18,
-				$19, $20, $21,
-				$22, $23, $24, $25,
-				$26, $27, $28,
-				$29, $30, $31, $32
+				$1,$2,$3,$4,$5,$6,$7,
+				$8,$9,$10,$11,$12,$13,
+				$14,$15,$16,
+				$17,$18,$19,
+				$20,$21,$22,
+				$23,$24,$25,$26,$27,
+				$28,$29,$30,$31,$32,
+				$33,$34,$35,
+				$36,$37,$38,$39
 			)
 		`,
 			p.ID, run.ID, run.TargetID, string(p.Transport), p.ProbeProfile, p.RemoteIP, p.Port,
-			p.Reachable, p.HandshakeMS, p.TLSVersion, p.CipherSuite, p.CipherAEADBits,
+			p.Reachable, p.HandshakeMS, p.STARTTLSSupported, p.TLSVersion, p.CipherSuite, p.CipherAEADBits,
 			p.KeyExchangeGroup, p.KeyExchangeIsPQC, p.KeyExchangeIsHybrid,
 			p.NegotiatedALPN, p.HelloRetryRequest, p.ECHAccepted,
 			p.ServerSigScheme, p.ServerSigIsPQC, p.ServerSigSource,
-			p.OCSPStapled, p.OCSPStatus, p.Trusted, p.VerifyError,
+			p.OCSPStapled, p.OCSPStatus, p.Trusted, p.TrustSource, p.VerifyError,
+			p.MTLSRequested, p.MTLSRequired, p.MTLSAuthenticated, mtlsJSON, sshJSON,
 			leafRef, nonNilStrSlice(p.ChainSHA256Order), chainJSON,
 			groupsJSON, sctsJSON, p.ErrorMessage, p.ProbedAt,
 		)
@@ -438,14 +582,12 @@ func (s *PostgresStore) SaveScanRun(ctx context.Context, run *domain.ScanRun) er
 		}
 	}
 
-	// 4. Persist drift events detected during this run.
 	for _, ev := range run.DriftEvents {
 		if err := insertDriftEventTx(ctx, tx, ev); err != nil {
 			return fmt.Errorf("insert drift_event: %w", err)
 		}
 	}
 
-	// 5. Update target scan timestamps & schedule next run.
 	_, err = tx.Exec(ctx, `
 		UPDATE targets
 		SET last_scan_at = NOW(),
@@ -521,24 +663,24 @@ func insertDriftEventTx(ctx context.Context, tx pgx.Tx, ev domain.DriftEvent) er
 
 func (s *PostgresStore) GetScanRun(ctx context.Context, id uuid.UUID) (*domain.ScanRun, error) {
 	var run domain.ScanRun
-	var pqcJSON []byte
+	var pqcJSON, agilityJSON []byte
 	err := s.pool.QueryRow(ctx, `
-		SELECT sr.id, sr.target_id, t.hostname, t.port, sr.trigger_source, sr.status,
+		SELECT sr.id, sr.target_id, t.hostname, t.port, sr.exposure, sr.protocol, sr.trigger_source, sr.status,
 			sr.started_at, sr.completed_at, sr.duration_ms,
 			sr.resolved_ips, sr.alt_svc_header, sr.alt_svc_quic_port,
 			sr.tcp_reachable, sr.quic_reachable, sr.transport_divergence, sr.transport_divergence_reasons,
 			sr.multi_issuer_detected, sr.observed_issuers, sr.ct_compliant,
-			sr.pqc_assessment_json, sr.error_message
+			sr.pqc_assessment_json, sr.agility_assessment_json, sr.error_message
 		FROM scan_runs sr
 		JOIN targets t ON t.id = sr.target_id
 		WHERE sr.id = $1
 	`, id).Scan(
-		&run.ID, &run.TargetID, &run.Hostname, &run.Port, &run.TriggerSource, &run.Status,
+		&run.ID, &run.TargetID, &run.Hostname, &run.Port, &run.Exposure, &run.Protocol, &run.TriggerSource, &run.Status,
 		&run.StartedAt, &run.CompletedAt, &run.DurationMS,
 		&run.ResolvedIPs, &run.AltSvcHeader, &run.AltSvcQUICPort,
 		&run.TCPReachable, &run.QUICReachable, &run.TransportDivergence, &run.TransportDivergenceReasons,
 		&run.MultiIssuerDetected, &run.ObservedIssuers, &run.CTCompliant,
-		&pqcJSON, &run.ErrorMessage,
+		&pqcJSON, &agilityJSON, &run.ErrorMessage,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -547,6 +689,7 @@ func (s *PostgresStore) GetScanRun(ctx context.Context, id uuid.UUID) (*domain.S
 		return nil, err
 	}
 	_ = json.Unmarshal(pqcJSON, &run.PQCAssessment)
+	_ = json.Unmarshal(agilityJSON, &run.AgilityAssessment)
 
 	if err := s.hydrateScanRunChildren(ctx, &run); err != nil {
 		return nil, err
@@ -573,12 +716,12 @@ func (s *PostgresStore) ListScanRuns(ctx context.Context, targetID uuid.UUID, li
 		limit = 25
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT sr.id, sr.target_id, t.hostname, t.port, sr.trigger_source, sr.status,
+		SELECT sr.id, sr.target_id, t.hostname, t.port, sr.exposure, sr.protocol, sr.trigger_source, sr.status,
 			sr.started_at, sr.completed_at, sr.duration_ms,
 			sr.resolved_ips, sr.alt_svc_header, sr.alt_svc_quic_port,
 			sr.tcp_reachable, sr.quic_reachable, sr.transport_divergence, sr.transport_divergence_reasons,
 			sr.multi_issuer_detected, sr.observed_issuers, sr.ct_compliant,
-			sr.pqc_assessment_json, sr.error_message
+			sr.pqc_assessment_json, sr.agility_assessment_json, sr.error_message
 		FROM scan_runs sr
 		JOIN targets t ON t.id = sr.target_id
 		WHERE sr.target_id = $1
@@ -593,18 +736,19 @@ func (s *PostgresStore) ListScanRuns(ctx context.Context, targetID uuid.UUID, li
 	var runs []domain.ScanRun
 	for rows.Next() {
 		var run domain.ScanRun
-		var pqcJSON []byte
+		var pqcJSON, agilityJSON []byte
 		if err := rows.Scan(
-			&run.ID, &run.TargetID, &run.Hostname, &run.Port, &run.TriggerSource, &run.Status,
+			&run.ID, &run.TargetID, &run.Hostname, &run.Port, &run.Exposure, &run.Protocol, &run.TriggerSource, &run.Status,
 			&run.StartedAt, &run.CompletedAt, &run.DurationMS,
 			&run.ResolvedIPs, &run.AltSvcHeader, &run.AltSvcQUICPort,
 			&run.TCPReachable, &run.QUICReachable, &run.TransportDivergence, &run.TransportDivergenceReasons,
 			&run.MultiIssuerDetected, &run.ObservedIssuers, &run.CTCompliant,
-			&pqcJSON, &run.ErrorMessage,
+			&pqcJSON, &agilityJSON, &run.ErrorMessage,
 		); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal(pqcJSON, &run.PQCAssessment)
+		_ = json.Unmarshal(agilityJSON, &run.AgilityAssessment)
 		runs = append(runs, run)
 	}
 	if runs == nil {
@@ -649,11 +793,12 @@ func (s *PostgresStore) ListAllLatestScanRuns(ctx context.Context) ([]*domain.Sc
 func (s *PostgresStore) hydrateScanRunChildren(ctx context.Context, run *domain.ScanRun) error {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, scan_run_id, target_id, transport, probe_profile, remote_ip, port,
-			reachable, handshake_ms, tls_version, cipher_suite, cipher_aead_bits,
+			reachable, handshake_ms, starttls_supported, tls_version, cipher_suite, cipher_aead_bits,
 			key_exchange_group, key_exchange_is_pqc, key_exchange_is_hybrid,
 			negotiated_alpn, hello_retry_request, ech_accepted,
 			server_sig_scheme, server_sig_is_pqc, server_sig_source,
-			ocsp_stapled, ocsp_status, trusted, verify_error,
+			ocsp_stapled, ocsp_status, trusted, trust_source, verify_error,
+			mtls_requested, mtls_required, mtls_authenticated, mtls_details_json, ssh_details_json,
 			COALESCE(leaf_cert_sha256, ''), chain_sha256_order, chain_analysis_json,
 			supported_groups_json, scts_json, error_message, probed_at
 		FROM transport_probes
@@ -669,14 +814,15 @@ func (s *PostgresStore) hydrateScanRunChildren(ctx context.Context, run *domain.
 	var probes []domain.TransportProbe
 	for rows.Next() {
 		var p domain.TransportProbe
-		var chainJSON, groupsJSON, sctsJSON []byte
+		var chainJSON, groupsJSON, sctsJSON, mtlsJSON, sshJSON []byte
 		if err := rows.Scan(
 			&p.ID, &p.ScanRunID, &p.TargetID, &p.Transport, &p.ProbeProfile, &p.RemoteIP, &p.Port,
-			&p.Reachable, &p.HandshakeMS, &p.TLSVersion, &p.CipherSuite, &p.CipherAEADBits,
+			&p.Reachable, &p.HandshakeMS, &p.STARTTLSSupported, &p.TLSVersion, &p.CipherSuite, &p.CipherAEADBits,
 			&p.KeyExchangeGroup, &p.KeyExchangeIsPQC, &p.KeyExchangeIsHybrid,
 			&p.NegotiatedALPN, &p.HelloRetryRequest, &p.ECHAccepted,
 			&p.ServerSigScheme, &p.ServerSigIsPQC, &p.ServerSigSource,
-			&p.OCSPStapled, &p.OCSPStatus, &p.Trusted, &p.VerifyError,
+			&p.OCSPStapled, &p.OCSPStatus, &p.Trusted, &p.TrustSource, &p.VerifyError,
+			&p.MTLSRequested, &p.MTLSRequired, &p.MTLSAuthenticated, &mtlsJSON, &sshJSON,
 			&p.LeafCertSHA256, &p.ChainSHA256Order, &chainJSON,
 			&groupsJSON, &sctsJSON, &p.ErrorMessage, &p.ProbedAt,
 		); err != nil {
@@ -685,6 +831,18 @@ func (s *PostgresStore) hydrateScanRunChildren(ctx context.Context, run *domain.
 		_ = json.Unmarshal(chainJSON, &p.ChainAnalysis)
 		_ = json.Unmarshal(groupsJSON, &p.SupportedGroups)
 		_ = json.Unmarshal(sctsJSON, &p.SCTs)
+		if len(mtlsJSON) > 2 {
+			var md domain.MTLSDetails
+			if json.Unmarshal(mtlsJSON, &md) == nil && (md.Requested || md.Required) {
+				p.MTLSDetails = &md
+			}
+		}
+		if len(sshJSON) > 2 {
+			var sd domain.SSHDetails
+			if json.Unmarshal(sshJSON, &sd) == nil && sd.ServerBanner != "" {
+				p.SSHDetails = &sd
+			}
+		}
 		if p.LeafCertSHA256 != "" {
 			certSHASet[p.LeafCertSHA256] = struct{}{}
 		}
@@ -698,7 +856,6 @@ func (s *PostgresStore) hydrateScanRunChildren(ctx context.Context, run *domain.
 	}
 	run.Probes = probes
 
-	// Load associated certificates.
 	if len(certSHASet) > 0 {
 		shas := make([]string, 0, len(certSHASet))
 		for k := range certSHASet {
@@ -718,7 +875,6 @@ func (s *PostgresStore) hydrateScanRunChildren(ctx context.Context, run *domain.
 		}
 	}
 
-	// Load drift events for this scan run.
 	dRows, err := s.pool.Query(ctx, `
 		SELECT d.id, d.target_id, t.hostname, d.scan_run_id, d.event_type, d.severity,
 			d.title, d.description, d.previous_cert_sha256, d.current_cert_sha256,
@@ -1066,8 +1222,6 @@ func (s *PostgresStore) EnqueueJob(ctx context.Context, targetID uuid.UUID, jobT
 }
 
 func (s *PostgresStore) EnqueueDueScans(ctx context.Context) (int, error) {
-	// Atomically enqueue endpoint_scan jobs for enabled targets whose next_scan_at has elapsed
-	// and that don't already have a pending or running endpoint_scan job.
 	ct, err := s.pool.Exec(ctx, `
 		INSERT INTO scan_jobs (target_id, job_type, status, priority)
 		SELECT t.id, 'endpoint_scan', 'pending', 0
@@ -1094,7 +1248,6 @@ func (s *PostgresStore) ClaimNextJob(ctx context.Context, workerID string, lease
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Reclaim expired worker leases first so crashed workers never stall jobs.
 	_, _ = tx.Exec(ctx, `
 		UPDATE scan_jobs
 		SET status = 'pending', locked_by = '', locked_until = NULL, updated_at = NOW()
@@ -1157,7 +1310,6 @@ func (s *PostgresStore) CompleteJob(ctx context.Context, jobID uuid.UUID) error 
 }
 
 func (s *PostgresStore) FailJob(ctx context.Context, jobID uuid.UUID, errMsg string) error {
-	// Exponential backoff retry until attempts >= max_attempts, then dead-letter as 'failed'.
 	_, err := s.pool.Exec(ctx, `
 		UPDATE scan_jobs
 		SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
@@ -1172,7 +1324,7 @@ func (s *PostgresStore) FailJob(ctx context.Context, jobID uuid.UUID, errMsg str
 }
 
 // ---------------------------------------------------------------------------
-// Fleet Dashboard Overview
+// Fleet Dashboard Overview & Blast Radius
 // ---------------------------------------------------------------------------
 
 func (s *PostgresStore) GetDashboardOverview(ctx context.Context) (domain.DashboardOverview, error) {
@@ -1182,16 +1334,30 @@ func (s *PostgresStore) GetDashboardOverview(ctx context.Context) (domain.Dashbo
 		AuthenticationBreakdown:  map[string]int{},
 		IssuerDistribution:       map[string]int{},
 		KeyAlgorithmDistribution: map[string]int{},
+		ProtocolDistribution:     map[string]int{},
 		RecentDriftEvents:        []domain.DriftEvent{},
 	}
 
 	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM targets`).Scan(&ov.TotalTargets)
+	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM targets WHERE exposure = 'internal'`).Scan(&ov.InternalTargets)
+	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM targets WHERE exposure = 'public'`).Scan(&ov.PublicTargets)
 	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM certificates WHERE is_ca = FALSE`).Scan(&ov.TotalCertificates)
 	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM scan_runs WHERE started_at >= NOW() - INTERVAL '24 hours'`).Scan(&ov.TotalScans24h)
 	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM drift_events WHERE acknowledged = FALSE`).Scan(&ov.UnacknowledgedDriftEvents)
 	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM certificates WHERE is_ca = FALSE AND not_after <= NOW() + INTERVAL '30 days'`).Scan(&ov.ExpiringWithin30Days)
 
-	// Aggregate across the latest scan run per target.
+	pRows, err := s.pool.Query(ctx, `SELECT protocol, COUNT(*) FROM targets GROUP BY 1`)
+	if err == nil {
+		defer pRows.Close()
+		for pRows.Next() {
+			var k string
+			var v int
+			if pRows.Scan(&k, &v) == nil {
+				ov.ProtocolDistribution[k] = v
+			}
+		}
+	}
+
 	rows, err := s.pool.Query(ctx, `
 		WITH latest AS (
 			SELECT DISTINCT ON (target_id) *
@@ -1199,21 +1365,22 @@ func (s *PostgresStore) GetDashboardOverview(ctx context.Context) (domain.Dashbo
 			ORDER BY target_id, started_at DESC
 		)
 		SELECT quic_reachable, transport_divergence, multi_issuer_detected, ct_compliant,
-			conf_pqc_status, conf_pqc_score, auth_pqc_status, auth_pqc_score, overall_pqc_posture
+			conf_pqc_status, conf_pqc_score, auth_pqc_status, auth_pqc_score,
+			agility_score, overall_pqc_posture
 		FROM latest
 	`)
 	if err == nil {
 		defer rows.Close()
-		var count int
-		var confSum, authSum int
+		var count, confSum, authSum, agSum int
 		for rows.Next() {
 			var quic, div, multi, ct bool
 			var confStatus, authStatus, overall string
-			var confScore, authScore int
-			if err := rows.Scan(&quic, &div, &multi, &ct, &confStatus, &confScore, &authStatus, &authScore, &overall); err == nil {
+			var confScore, authScore, agScore int
+			if err := rows.Scan(&quic, &div, &multi, &ct, &confStatus, &confScore, &authStatus, &authScore, &agScore, &overall); err == nil {
 				count++
 				confSum += confScore
 				authSum += authScore
+				agSum += agScore
 				if quic {
 					ov.QUICEnabledTargets++
 				}
@@ -1237,10 +1404,10 @@ func (s *PostgresStore) GetDashboardOverview(ctx context.Context) (domain.Dashbo
 		if count > 0 {
 			ov.AvgConfidentialityPQCScore = float64(confSum) / float64(count)
 			ov.AvgAuthenticationPQCScore = float64(authSum) / float64(count)
+			ov.AvgCryptoAgilityScore = float64(agSum) / float64(count)
 		}
 	}
 
-	// Issuer & key algorithm distribution on leaf certs.
 	iRows, err := s.pool.Query(ctx, `SELECT COALESCE(NULLIF(issuer_cn,''), issuer_org, 'Unknown'), COUNT(*) FROM certificates WHERE is_ca = FALSE GROUP BY 1 ORDER BY 2 DESC LIMIT 12`)
 	if err == nil {
 		defer iRows.Close()
@@ -1270,6 +1437,14 @@ func (s *PostgresStore) GetDashboardOverview(ctx context.Context) (domain.Dashbo
 	}
 
 	return ov, nil
+}
+
+func (s *PostgresStore) GetBlastRadiusReport(ctx context.Context) (domain.BlastRadiusReport, error) {
+	targets, err := s.ListTargets(ctx)
+	if err != nil {
+		return domain.BlastRadiusReport{}, err
+	}
+	return ComputeBlastRadiusReport(targets), nil
 }
 
 // ---------------------------------------------------------------------------
@@ -1313,7 +1488,6 @@ func (s *PostgresStore) SubscribeEvents(ctx context.Context) (<-chan string, err
 				select {
 				case ch <- notif.Payload:
 				default:
-					// Drop if slow SSE consumer lags to avoid blocking PG listener.
 				}
 			}
 		}

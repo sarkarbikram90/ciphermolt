@@ -26,6 +26,30 @@ func DetectDriftEvents(
 ) []domain.DriftEvent {
 	var events []domain.DriftEvent
 
+	// 0. Plaintext STARTTLS refusal check on internal infrastructure protocols.
+	for _, p := range current.Probes {
+		if p.Reachable &&
+			(p.Transport == domain.TransportSTARTTLSPostgres ||
+				p.Transport == domain.TransportSTARTTLSSMTP ||
+				p.Transport == domain.TransportSTARTTLSLDAP ||
+				p.Transport == domain.TransportSTARTTLSMySQL) &&
+			!p.STARTTLSSupported {
+			events = append(events, domain.DriftEvent{
+				ID:          uuid.New(),
+				TargetID:    target.ID,
+				Hostname:    target.Hostname,
+				ScanRunID:   current.ID,
+				EventType:   domain.DriftSTARTTLSDisabled,
+				Severity:    domain.SeverityCritical,
+				Title:       fmt.Sprintf("STARTTLS disabled on %s (%s:%d)", target.Hostname, target.Protocol, target.Port),
+				Description: p.ErrorMessage,
+				Details:     map[string]any{"protocol": target.Protocol, "remote_ip": p.RemoteIP, "port": p.Port},
+				DetectedAt:  now.UTC(),
+			})
+			break
+		}
+	}
+
 	// 1. Multi-issuer detection within the current scan (e.g. edge/CDN serving Amazon CA + GeoTrust CA).
 	if len(current.ObservedIssuers) > 1 {
 		events = append(events, domain.DriftEvent{

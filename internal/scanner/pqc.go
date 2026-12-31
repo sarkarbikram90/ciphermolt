@@ -9,11 +9,23 @@ import (
 	"github.com/sarkarbikram90/keypath-discovery/internal/domain"
 )
 
-// AssessDualPlanePQC produces independent, evidence-backed Post-Quantum Cryptography assessments
-// for (1) Confidentiality / Key Establishment (HNDL protection) and (2) Authentication / Identity.
+// AssessDualPlanePQC evaluates public targets using standard public-PKI + CT criteria.
 func AssessDualPlanePQC(
 	probes []domain.TransportProbe,
 	certsBySHA map[string]domain.CertificateRecord,
+	now time.Time,
+) domain.DualPlanePQCAssessment {
+	return AssessDualPlanePQCWithPolicy(probes, certsBySHA, domain.ExposurePublic, domain.ProtocolTLS, now)
+}
+
+// AssessDualPlanePQCWithPolicy produces independent Post-Quantum assessments for:
+//   - Plane A: Confidentiality / Key Establishment (HNDL protection) across TCP TLS, QUIC/HTTP/3, STARTTLS, and SSH
+//   - Plane B: Authentication / Identity, adapting cleanly for Private Enterprise PKI (no public CT penalty)
+func AssessDualPlanePQCWithPolicy(
+	probes []domain.TransportProbe,
+	certsBySHA map[string]domain.CertificateRecord,
+	exposure domain.Exposure,
+	protocol domain.Protocol,
 	now time.Time,
 ) domain.DualPlanePQCAssessment {
 	assessment := domain.DualPlanePQCAssessment{
@@ -21,66 +33,113 @@ func AssessDualPlanePQC(
 	}
 
 	var tcpProbes, quicProbes, reachable []domain.TransportProbe
+	mtlsRequiredBlocked := false
 	for _, p := range probes {
+		if p.MTLSRequired && !p.Reachable {
+			mtlsRequiredBlocked = true
+		}
 		if !p.Reachable {
 			continue
 		}
 		reachable = append(reachable, p)
 		switch p.Transport {
-		case domain.TransportTCPTLS:
-			tcpProbes = append(tcpProbes, p)
 		case domain.TransportQUICHTTP3:
 			quicProbes = append(quicProbes, p)
+		default:
+			tcpProbes = append(tcpProbes, p)
 		}
 	}
 
 	if len(reachable) == 0 {
 		assessment.OverallPosture = domain.OverallUnreachable
-		assessment.OverallSummary = "Endpoint unreachable over both TCP TLS and QUIC/HTTP/3."
+		if mtlsRequiredBlocked {
+			assessment.OverallSummary = "Endpoint mandates mTLS client certificate authentication. Attach an mTLS profile to complete full cryptographic inspection."
+		} else {
+			assessment.OverallSummary = "Endpoint unreachable over configured transports."
+		}
 		assessment.Confidentiality = domain.ConfidentialityAssessment{
 			Status:             domain.ConfPQCUnknown,
 			SupportedPQCGroups: []string{},
 			TransportParity:    "UNREACHABLE",
-			Findings:           []string{"No successful TLS or QUIC handshake completed."},
-			Recommendations:    []string{"Verify DNS resolution, firewall rules, and port availability (TCP/443 and UDP/443)."},
+			Findings:           []string{assessment.OverallSummary},
+			Recommendations:    []string{"Verify network routing, firewall rules, and mTLS profile if client certificates are required."},
 		}
 		assessment.Authentication = domain.AuthenticationAssessment{
 			Status:          domain.AuthPQCUnknown,
-			Findings:        []string{"No certificate chain could be observed."},
-			Recommendations: []string{"Restore reachability before assessing X.509 authentication posture."},
+			PrivatePKI:      exposure == domain.ExposureInternal,
+			CTNotApplicable: exposure == domain.ExposureInternal,
+			MTLSDetected:    mtlsRequiredBlocked,
+			Findings:        []string{"No completed handshake available for authentication assessment."},
+			Recommendations: []string{"Attach an mTLS client profile or restore reachability before reassessing."},
 		}
 		return assessment
 	}
 
-	conf := evaluateConfidentialityPlane(tcpProbes, quicProbes, reachable)
-	auth := evaluateAuthenticationPlane(reachable, certsBySHA)
+	// Detect plaintext STARTTLS refusal immediately as AT_RISK.
+	if protocol != domain.ProtocolTLS && protocol != domain.ProtocolSSH && protocol != "" {
+		anyTLSUpgraded := false
+		for _, p := range reachable {
+			if p.STARTTLSSupported && p.TLSVersion != "" {
+				anyTLSUpgraded = true
+				break
+			}
+		}
+		if !anyTLSUpgraded {
+			assessment.OverallPosture = domain.OverallAtRisk
+			assessment.OverallSummary = fmt.Sprintf("CRITICAL: %s service declined STARTTLS upgrade — internal traffic is transmitted in plaintext!", strings.ToUpper(string(protocol)))
+			assessment.Confidentiality = domain.ConfidentialityAssessment{
+				Status:             domain.ConfPQCWeakOrDeprecated,
+				Score:              0,
+				HNDLProtected:      false,
+				SupportedPQCGroups: []string{},
+				TransportParity:    "PLAINTEXT",
+				Findings:           []string{assessment.OverallSummary},
+				Recommendations:    []string{fmt.Sprintf("Enable mandatory TLS 1.3 / STARTTLS on %s with hybrid PQC key exchange.", protocol)},
+			}
+			assessment.Authentication = domain.AuthenticationAssessment{
+				Status:          domain.AuthPQCUntrustedOrWeak,
+				Score:           0,
+				PrivatePKI:      exposure == domain.ExposureInternal,
+				CTNotApplicable: exposure == domain.ExposureInternal,
+				Findings:        []string{"No server certificate presented because STARTTLS was refused."},
+				Recommendations: []string{"Provision an internal CA certificate and enforce TLS on all internal database/directory/mail connections."},
+			}
+			return assessment
+		}
+	}
+
+	conf := evaluateConfidentialityPlane(tcpProbes, quicProbes, reachable, protocol)
+	auth := evaluateAuthenticationPlane(reachable, certsBySHA, exposure, protocol)
 
 	assessment.Confidentiality = conf
 	assessment.Authentication = auth
 
-	// Synthesize overall posture without conflating confidentiality and authentication.
 	confPQC := conf.Status == domain.ConfPQCHybridDeployed || conf.Status == domain.ConfPQCQuantumReadyPure
 	authPQC := auth.Status == domain.AuthPQCHybridDeployed || auth.Status == domain.AuthPQCQuantumReadyPure
 
 	switch {
 	case !auth.ChainTrusted || auth.Status == domain.AuthPQCUntrustedOrWeak || conf.Status == domain.ConfPQCWeakOrDeprecated:
 		assessment.OverallPosture = domain.OverallAtRisk
-		assessment.OverallSummary = "Critical TLS or certificate trust issues require immediate remediation before PQC readiness."
+		assessment.OverallSummary = "Critical TLS/SSH trust or weak cryptography issues require remediation before PQC readiness."
 	case confPQC && authPQC:
 		assessment.OverallPosture = domain.OverallFullyQuantumReady
 		assessment.OverallSummary = "Both key establishment (confidentiality) and identity/signature (authentication) use post-quantum cryptography."
 	case confPQC && !authPQC:
 		assessment.OverallPosture = domain.OverallPartiallyMigratedHNDL
-		assessment.OverallSummary = fmt.Sprintf(
-			"Partially migrated: hybrid PQC key exchange (%s) protects confidentiality against Harvest-Now-Decrypt-Later threats, while server handshake signature (%s) and X.509 certificate chain (%s-%d) remain classical.",
-			bestNegotiatedGroup(conf),
-			auth.ServerSignatureScheme,
-			auth.LeafKeyAlgorithm,
-			auth.LeafKeyBits,
-		)
+		if protocol == domain.ProtocolSSH {
+			assessment.OverallSummary = fmt.Sprintf("Partially migrated SSH: hybrid PQC KEX (%s) protects sessions against HNDL, while host key authentication (%s) remains classical.", bestNegotiatedGroup(conf), auth.ServerSignatureScheme)
+		} else {
+			assessment.OverallSummary = fmt.Sprintf(
+				"Partially migrated: hybrid PQC key exchange (%s) protects confidentiality against Harvest-Now-Decrypt-Later threats, while server handshake signature (%s) and X.509 certificate chain (%s-%d) remain classical.",
+				bestNegotiatedGroup(conf),
+				auth.ServerSignatureScheme,
+				auth.LeafKeyAlgorithm,
+				auth.LeafKeyBits,
+			)
+		}
 	default:
 		assessment.OverallPosture = domain.OverallClassicalModern
-		assessment.OverallSummary = "Classical cryptography only: TLS connection is modern and trusted, but no post-quantum key exchange or PQC authentication was negotiated."
+		assessment.OverallSummary = "Classical cryptography only: transport is modern and trusted, but no post-quantum key exchange or PQC authentication was negotiated."
 	}
 
 	return assessment
@@ -88,6 +147,7 @@ func AssessDualPlanePQC(
 
 func evaluateConfidentialityPlane(
 	tcpProbes, quicProbes, reachable []domain.TransportProbe,
+	protocol domain.Protocol,
 ) domain.ConfidentialityAssessment {
 	c := domain.ConfidentialityAssessment{
 		SupportedPQCGroups: []string{},
@@ -133,10 +193,13 @@ func evaluateConfidentialityPlane(
 	}
 
 	for _, p := range reachable {
-		if p.TLSVersion == "TLS 1.3" {
+		if p.TLSVersion == "TLS 1.3" || p.TLSVersion == "SSH-2.0" {
 			anyTLS13 = true
 		}
 		if p.TLSVersion == "TLS 1.0" || p.TLSVersion == "TLS 1.1" || strings.Contains(p.KeyExchangeGroup, "NONE") {
+			anyWeakTLS = true
+		}
+		if p.SSHDetails != nil && len(p.SSHDetails.WeakAlgsOffered) > 0 && !p.KeyExchangeIsPQC {
 			anyWeakTLS = true
 		}
 		if p.HelloRetryRequest {
@@ -160,11 +223,14 @@ func evaluateConfidentialityPlane(
 
 	c.TLS13Supported = anyTLS13
 	c.SymmetricCipher = bestCipher
-	c.SymmetricQuantumBits = bestAEADBits / 2 // Grover's algorithm effective security reduction
+	c.SymmetricQuantumBits = bestAEADBits / 2
 	c.HRRPenaltyDetected = anyHRR
 
-	// Evaluate transport parity between TCP TLS and QUIC/HTTP/3.
 	switch {
+	case protocol == domain.ProtocolSSH:
+		c.TransportParity = "SSH_TCP"
+	case protocol != domain.ProtocolTLS && protocol != "":
+		c.TransportParity = "STARTTLS_" + strings.ToUpper(string(protocol))
 	case len(tcpProbes) > 0 && len(quicProbes) > 0:
 		switch {
 		case tcpPQC == quicPQC:
@@ -212,7 +278,7 @@ func evaluateConfidentialityPlane(
 		if bestAEADBits >= 256 {
 			score += 7
 		}
-		if c.TransportParity == "PARITY" && c.QUICSupported {
+		if (c.TransportParity == "PARITY" && c.QUICSupported) || protocol != domain.ProtocolTLS {
 			score += 5
 		} else if c.TransportParity == "QUIC_AHEAD" || c.TransportParity == "TCP_AHEAD" {
 			score -= 8
@@ -239,8 +305,12 @@ func evaluateConfidentialityPlane(
 			score += 5
 		}
 		c.Score = clampScore(score)
-		c.Findings = append(c.Findings, fmt.Sprintf("TLS 1.3 is active with classical key exchange (%s); traffic remains vulnerable to Harvest-Now-Decrypt-Later decryption.", bestNegotiatedGroup(c)))
-		c.Recommendations = append(c.Recommendations, "Enable RFC 10024 hybrid key exchange (X25519MLKEM768) on both TCP TLS and QUIC/HTTP/3 listeners.")
+		c.Findings = append(c.Findings, fmt.Sprintf("Modern transport active with classical key exchange (%s); traffic remains vulnerable to HNDL decryption.", bestNegotiatedGroup(c)))
+		if protocol == domain.ProtocolSSH {
+			c.Recommendations = append(c.Recommendations, "Upgrade SSH to OpenSSH 9.9+ and enable mlkem768x25519-sha256.")
+		} else {
+			c.Recommendations = append(c.Recommendations, "Enable RFC 10024 hybrid key exchange (X25519MLKEM768) on internal/edge TLS listeners.")
+		}
 	default:
 		c.Status = domain.ConfPQCClassicalOnly
 		c.HNDLProtected = false
@@ -249,7 +319,7 @@ func evaluateConfidentialityPlane(
 		c.Recommendations = append(c.Recommendations, "Enable TLS 1.3 and configure hybrid X25519MLKEM768 key exchange.")
 	}
 
-	if !c.QUICSupported {
+	if protocol == domain.ProtocolTLS && !c.QUICSupported {
 		c.Findings = append(c.Findings, "QUIC/HTTP/3 was not reachable on UDP; only TCP TLS posture was observed.")
 	}
 
@@ -259,13 +329,17 @@ func evaluateConfidentialityPlane(
 func evaluateAuthenticationPlane(
 	reachable []domain.TransportProbe,
 	certsBySHA map[string]domain.CertificateRecord,
+	exposure domain.Exposure,
+	protocol domain.Protocol,
 ) domain.AuthenticationAssessment {
+	isInternal := exposure == domain.ExposureInternal
 	a := domain.AuthenticationAssessment{
+		PrivatePKI:      isInternal,
+		CTNotApplicable: isInternal || protocol == domain.ProtocolSSH,
 		Findings:        []string{},
 		Recommendations: []string{},
 	}
 
-	// Pick the primary probe (preferring a trusted probe, then QUIC or TCP default).
 	primary := reachable[0]
 	for _, p := range reachable {
 		if p.Trusted && p.ProbeProfile == "default" {
@@ -273,9 +347,36 @@ func evaluateAuthenticationPlane(
 			break
 		}
 	}
+	for _, p := range reachable {
+		if p.MTLSRequested || p.MTLSRequired {
+			a.MTLSDetected = true
+		}
+	}
+
+	// SSH authentication evaluation path.
+	if protocol == domain.ProtocolSSH {
+		a.ChainTrusted = true
+		a.TrustSource = "ssh_host_kexinit"
+		a.ServerSignatureScheme = primary.ServerSigScheme
+		a.ChainFullyClassical = true
+		a.CABLifetimeStatus = "SSH_HOST_KEY"
+		if primary.SSHDetails != nil && len(primary.SSHDetails.WeakAlgsOffered) > 0 {
+			a.Status = domain.AuthPQCClassicalLegacy
+			a.Score = 35
+			a.Findings = append(a.Findings, fmt.Sprintf("SSH server advertises deprecated algorithms: %s", strings.Join(primary.SSHDetails.WeakAlgsOffered, ", ")))
+			a.Recommendations = append(a.Recommendations, "Disable legacy ssh-rsa/SHA-1/CBC algorithms in sshd_config and restrict to ssh-ed25519 / SSH CA certs.")
+		} else {
+			a.Status = domain.AuthPQCClassicalModern
+			a.Score = 58
+			a.Findings = append(a.Findings, fmt.Sprintf("SSH host authentication uses classical modern algorithms (%s).", primary.ServerSigScheme))
+			a.Recommendations = append(a.Recommendations, "Adopt short-lived SSH CA host certificates to simplify future post-quantum SSH host-key migration.")
+		}
+		return a
+	}
 
 	leaf, hasLeaf := certsBySHA[primary.LeafCertSHA256]
 	a.ChainTrusted = primary.Trusted
+	a.TrustSource = primary.TrustSource
 	a.ServerSignatureScheme = primary.ServerSigScheme
 
 	if !hasLeaf {
@@ -292,12 +393,16 @@ func evaluateAuthenticationPlane(
 	a.CABLifetimeStatus = leaf.CABLifetimeStatus
 	a.AgilityReadyFor2027 = leaf.LifetimeDays <= 100
 
-	// Evaluate CT compliance from collected SCTs.
-	ctCompliant, _, distinctOps := EvaluateCTCompliance(primary.SCTs, leaf.LifetimeDays)
-	a.CTCompliant = ctCompliant
-	a.CTDistinctOperators = distinctOps
+	// Evaluate CT compliance ONLY for public PKI targets; Private PKI intentionally omits public CT!
+	if isInternal {
+		a.CTCompliant = true // Not penalized for internal private PKI
+		a.CTNotApplicable = true
+	} else {
+		ctCompliant, _, distinctOps := EvaluateCTCompliance(primary.SCTs, leaf.LifetimeDays)
+		a.CTCompliant = ctCompliant
+		a.CTDistinctOperators = distinctOps
+	}
 
-	// Inspect entire chain for PQC vs classical authentication.
 	anyChainPQC := leaf.PubKeyPQC || leaf.SigPQC || primary.ServerSigIsPQC
 	allChainPQC := leaf.PubKeyPQC && leaf.SigPQC && primary.ServerSigIsPQC
 	for _, link := range primary.ChainAnalysis.Links {
@@ -320,7 +425,11 @@ func evaluateAuthenticationPlane(
 		a.QuantumResistantAuth = false
 		if !primary.Trusted {
 			a.Findings = append(a.Findings, fmt.Sprintf("Certificate chain failed trust verification: %s", primary.VerifyError))
-			a.Recommendations = append(a.Recommendations, "Deploy a publicly trusted X.509 certificate chain with all required intermediate CAs.")
+			if isInternal {
+				a.Recommendations = append(a.Recommendations, "Upload your Enterprise Private Root/Intermediate CA bundle and bind it to this internal target.")
+			} else {
+				a.Recommendations = append(a.Recommendations, "Deploy a publicly trusted X.509 certificate chain with all required intermediate CAs.")
+			}
 		}
 		if primary.ChainAnalysis.HasWeakKey || primary.ChainAnalysis.HasWeakSignature {
 			a.Findings = append(a.Findings, "Weak classical cryptographic key or signature detected in certificate chain.")
@@ -336,11 +445,12 @@ func evaluateAuthenticationPlane(
 		a.QuantumResistantAuth = true
 		a.Score = 82
 		a.Findings = append(a.Findings, "Hybrid/transitional post-quantum signature cryptography detected in authentication plane.")
-		a.Recommendations = append(a.Recommendations, "Track CA root program adoption to complete transition to full ML-DSA certificate chains.")
 	default:
-		// Trusted classical chain — distinguish modern vs legacy classical hygiene & CLM agility.
 		a.QuantumResistantAuth = false
-		if leaf.PubKeyAlg == "RSA" && leaf.PubKeyBits == 2048 && leaf.LifetimeDays > 200 {
+		if leaf.LifetimeDays > 398 {
+			a.Status = domain.AuthPQCClassicalLegacy
+			a.Score = 38
+		} else if !isInternal && leaf.PubKeyAlg == "RSA" && leaf.PubKeyBits == 2048 && leaf.LifetimeDays > 200 {
 			a.Status = domain.AuthPQCClassicalLegacy
 			a.Score = 40
 		} else {
@@ -349,12 +459,16 @@ func evaluateAuthenticationPlane(
 			if leaf.PubKeyAlg == "ECDSA" || leaf.PubKeyAlg == "Ed25519" {
 				score += 5
 			}
-			if a.CTCompliant {
+			if isInternal {
+				score += 5 // Private PKI trusted via Enterprise CA bundle (no public CT requirement)
+			} else if a.CTCompliant {
 				score += 5
 			} else {
 				score -= 8
 			}
-			if leaf.LifetimeDays <= 100 {
+			if leaf.LifetimeDays <= 47 {
+				score += 8
+			} else if leaf.LifetimeDays <= 100 {
 				score += 5
 			} else if leaf.LifetimeDays <= 200 {
 				score += 2
@@ -368,22 +482,35 @@ func evaluateAuthenticationPlane(
 		}
 
 		a.Findings = append(a.Findings, fmt.Sprintf(
-			"Authentication plane remains classical: %s-%d leaf key, %s certificate signature, and %s TLS handshake signature.",
-			leaf.PubKeyAlg, leaf.PubKeyBits, leaf.SigAlg, primary.ServerSigScheme,
+			"Authentication plane remains classical: %s-%d leaf key, %s certificate signature, and %s TLS handshake signature (trust: %s).",
+			leaf.PubKeyAlg, leaf.PubKeyBits, leaf.SigAlg, primary.ServerSigScheme, primary.TrustSource,
 		))
-		a.Recommendations = append(a.Recommendations, "Maintain automated CLM/ACME crypto-agility to adopt ML-DSA / composite PQC X.509 certificates once browser root programs standardize them.")
+		if isInternal {
+			a.Recommendations = append(a.Recommendations, "Private PKI allows earlier ML-DSA / composite X.509 migration than public browser CAs — validate internal CA agility with short-lived automation.")
+		} else {
+			a.Recommendations = append(a.Recommendations, "Maintain automated CLM/ACME crypto-agility to adopt ML-DSA / composite PQC X.509 certificates once browser root programs standardize them.")
+		}
 	}
 
-	if !a.CTCompliant {
-		a.Findings = append(a.Findings, fmt.Sprintf("Certificate Transparency policy not satisfied (%d distinct operators found).", distinctOps))
+	if a.MTLSDetected {
+		a.Findings = append(a.Findings, "Mutual TLS (mTLS) client CertificateRequest observed on this endpoint.")
+	}
+
+	if isInternal {
+		a.Findings = append(a.Findings, "Internal Private PKI mode: public Certificate Transparency logging skipped to prevent internal topology leakage.")
+	} else if !a.CTCompliant {
+		a.Findings = append(a.Findings, fmt.Sprintf("Certificate Transparency policy not satisfied (%d distinct operators found).", a.CTDistinctOperators))
 		a.Recommendations = append(a.Recommendations, "Ensure certificates embed SCTs from at least 2 distinct CT log operators (3 SCTs for lifetimes > 180 days).")
 	} else {
-		a.Findings = append(a.Findings, fmt.Sprintf("Certificate Transparency compliant (%d SCTs across %d distinct log operators).", len(primary.SCTs), distinctOps))
+		a.Findings = append(a.Findings, fmt.Sprintf("Certificate Transparency compliant (%d SCTs across %d distinct log operators).", len(primary.SCTs), a.CTDistinctOperators))
 	}
 
-	if leaf.LifetimeDays > 200 {
-		a.Findings = append(a.Findings, fmt.Sprintf("Certificate lifetime (%d days) exceeds the CA/B Forum 200-day limit (effective March 15, 2026).", leaf.LifetimeDays))
-		a.Recommendations = append(a.Recommendations, "Automate certificate issuance to target <= 100-day (March 2027) and <= 47-day (March 2029) lifetimes.")
+	if leaf.LifetimeDays > 398 {
+		a.Findings = append(a.Findings, fmt.Sprintf("Multi-year static certificate (%d days) poses high crypto-agility risk during emergency CA or PQC transitions.", leaf.LifetimeDays))
+		a.Recommendations = append(a.Recommendations, "Migrate from multi-year manual certificates to automated <= 30-day or <= 90-day internal PKI issuance.")
+	} else if leaf.LifetimeDays > 200 {
+		a.Findings = append(a.Findings, fmt.Sprintf("Certificate lifetime (%d days) exceeds 200-day limit.", leaf.LifetimeDays))
+		a.Recommendations = append(a.Recommendations, "Automate certificate issuance to target <= 100-day and <= 47-day lifetimes.")
 	} else if leaf.LifetimeDays > 100 {
 		a.Findings = append(a.Findings, fmt.Sprintf("Certificate lifetime (%d days) complies with 2026 (200-day) limit, but will require shorter automation before March 15, 2027 (100-day limit).", leaf.LifetimeDays))
 	} else {
@@ -394,10 +521,10 @@ func evaluateAuthenticationPlane(
 }
 
 func bestNegotiatedGroup(c domain.ConfidentialityAssessment) string {
-	if c.QUICNegotiatedGroup != "" && strings.Contains(c.QUICNegotiatedGroup, "MLKEM") {
+	if c.QUICNegotiatedGroup != "" && strings.Contains(strings.ToUpper(c.QUICNegotiatedGroup), "MLKEM") {
 		return c.QUICNegotiatedGroup
 	}
-	if c.TCPNegotiatedGroup != "" && strings.Contains(c.TCPNegotiatedGroup, "MLKEM") {
+	if c.TCPNegotiatedGroup != "" && strings.Contains(strings.ToUpper(c.TCPNegotiatedGroup), "MLKEM") {
 		return c.TCPNegotiatedGroup
 	}
 	if c.QUICNegotiatedGroup != "" {

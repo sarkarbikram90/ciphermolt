@@ -29,12 +29,26 @@ type Config struct {
 	SchedulerInterval  time.Duration
 	EnableEmbeddedWork bool
 
-	// Scanner tuning
-	ProbeTimeout     time.Duration
-	MaxIPsPerTarget  int
-	CTQueryTimeout   time.Duration
-	CTBaseURL        string
-	RateLimitPerMin  int
+	// Scanner tuning & Private PKI
+	ProbeTimeout    time.Duration
+	MaxIPsPerTarget int
+	CTQueryTimeout  time.Duration
+	CTBaseURL       string
+	RateLimitPerMin int
+	CustomCAFile    string // Optional default Enterprise Root CA PEM bundle path
+
+	// Enterprise Network Guardrails (SSRF & CIDR scope enforcement)
+	AllowedCIDRs       []string // If non-empty, ONLY IPs inside these CIDRs may be probed
+	BlockedCIDRs       []string // Additional blocked CIDRs
+	BlockCloudMetadata bool     // Default true: blocks AWS/GCP/Azure/Alibaba metadata endpoints
+	AllowPrivateIPs    bool     // Default true for internal enterprise deployments; set false for public SaaS
+
+	// Enterprise Auth & RBAC
+	AuthMode        string // "none" (local dev), "apikey", or "jwt"
+	APIKeysRaw      string // Comma-separated "role:key" pairs, e.g. "admin:kp_adm_...,operator:kp_op_...,viewer:kp_vw_..."
+	JWTHMACSecret   string // HS256 shared secret (or OIDC proxy JWT signing secret)
+	JWTIssuer       string
+	JWTAudience     string
 }
 
 // Load reads configuration from environment variables with safe production defaults.
@@ -44,19 +58,11 @@ func Load() Config {
 		hostname = "keypath-worker"
 	}
 
-	corsRaw := envString("KEYPATH_CORS_ORIGINS", "http://localhost:5173,http://localhost:3000,http://localhost:8080")
-	var corsOrigins []string
-	for _, o := range strings.Split(corsRaw, ",") {
-		if trimmed := strings.TrimSpace(o); trimmed != "" {
-			corsOrigins = append(corsOrigins, trimmed)
-		}
-	}
-
 	return Config{
 		Environment:        envString("KEYPATH_ENV", "production"),
 		LogLevel:           envString("KEYPATH_LOG_LEVEL", "info"),
 		HTTPAddr:           envString("KEYPATH_HTTP_ADDR", ":8080"),
-		CORSOrigins:        corsOrigins,
+		CORSOrigins:        envCSV("KEYPATH_CORS_ORIGINS", "http://localhost:5173,http://localhost:3000,http://localhost:8080"),
 		StorageMode:        envString("KEYPATH_STORAGE_MODE", "postgres"),
 		DatabaseURL:        envString("DATABASE_URL", "postgres://keypath:keypath@localhost:5432/keypath_discovery?sslmode=disable"),
 		DBMaxConns:         int32(envInt("KEYPATH_DB_MAX_CONNS", 25)),
@@ -72,6 +78,16 @@ func Load() Config {
 		CTQueryTimeout:     envDuration("KEYPATH_CT_TIMEOUT", 20*time.Second),
 		CTBaseURL:          envString("KEYPATH_CT_BASE_URL", "https://crt.sh"),
 		RateLimitPerMin:    envInt("KEYPATH_RATE_LIMIT_PER_MIN", 120),
+		CustomCAFile:       envString("KEYPATH_CUSTOM_CA_FILE", ""),
+		AllowedCIDRs:       envCSV("KEYPATH_ALLOWED_CIDRS", ""),
+		BlockedCIDRs:       envCSV("KEYPATH_BLOCKED_CIDRS", ""),
+		BlockCloudMetadata: envBool("KEYPATH_BLOCK_CLOUD_METADATA", true),
+		AllowPrivateIPs:    envBool("KEYPATH_ALLOW_PRIVATE_IPS", true),
+		AuthMode:           envString("KEYPATH_AUTH_MODE", "none"),
+		APIKeysRaw:         envString("KEYPATH_API_KEYS", ""),
+		JWTHMACSecret:      envString("KEYPATH_JWT_SECRET", ""),
+		JWTIssuer:          envString("KEYPATH_JWT_ISSUER", ""),
+		JWTAudience:        envString("KEYPATH_JWT_AUDIENCE", ""),
 	}
 }
 
@@ -80,6 +96,20 @@ func envString(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func envCSV(key, fallback string) []string {
+	raw := envString(key, fallback)
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for _, item := range strings.Split(raw, ",") {
+		if t := strings.TrimSpace(item); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func envInt(key string, fallback int) int {

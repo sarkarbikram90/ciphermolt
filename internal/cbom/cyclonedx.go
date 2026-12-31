@@ -169,6 +169,10 @@ func GenerateFromScanRuns(scopeName string, runs []*domain.ScanRun) Document {
 			Name:        endpointLabel,
 			Description: run.PQCAssessment.OverallSummary,
 			Properties: []Property{
+				{Name: "keypath:exposure", Value: string(run.Exposure)},
+				{Name: "keypath:protocol", Value: string(run.Protocol)},
+				{Name: "keypath:agility:score", Value: fmt.Sprintf("%d", run.AgilityAssessment.Score)},
+				{Name: "keypath:agility:grade", Value: run.AgilityAssessment.Grade},
 				{Name: "keypath:pqc:overall_posture", Value: string(run.PQCAssessment.OverallPosture)},
 				{Name: "keypath:pqc:confidentiality_status", Value: string(run.PQCAssessment.Confidentiality.Status)},
 				{Name: "keypath:pqc:confidentiality_score", Value: fmt.Sprintf("%d", run.PQCAssessment.Confidentiality.Score)},
@@ -243,9 +247,21 @@ func GenerateFromScanRuns(scopeName string, runs []*domain.ScanRun) Document {
 
 			protoType := "tls"
 			transportName := "TCP TLS"
-			if p.Transport == domain.TransportQUICHTTP3 {
+			switch p.Transport {
+			case domain.TransportQUICHTTP3:
 				protoType = "quic"
 				transportName = "QUIC/HTTP/3"
+			case domain.TransportSSH:
+				protoType = "ssh"
+				transportName = "SSH-2.0"
+			case domain.TransportSTARTTLSPostgres:
+				transportName = "PostgreSQL STARTTLS"
+			case domain.TransportSTARTTLSSMTP:
+				transportName = "SMTP STARTTLS"
+			case domain.TransportSTARTTLSLDAP:
+				transportName = "LDAP STARTTLS"
+			case domain.TransportSTARTTLSMySQL:
+				transportName = "MySQL STARTTLS"
 			}
 
 			protoRef := fmt.Sprintf("protocol:%s:%s:%s:%s",
@@ -360,9 +376,14 @@ func GenerateFromScanRuns(scopeName string, runs []*domain.ScanRun) Document {
 
 func expandKeyExchangeAlgorithms(group string) []Component {
 	switch group {
-	case "X25519MLKEM768":
+	case "X25519MLKEM768", "mlkem768x25519-sha256":
 		return []Component{
 			buildAlgorithmComponent("ML-KEM-768", "kem"),
+			buildAlgorithmComponent("X25519", "key-agree"),
+		}
+	case "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com":
+		return []Component{
+			buildAlgorithmComponent("sntrup761", "kem"),
 			buildAlgorithmComponent("X25519", "key-agree"),
 		}
 	case "SecP256r1MLKEM768":
@@ -402,6 +423,12 @@ func buildAlgorithmComponent(name, defaultPrimitive string) Component {
 		algProps.ClassicalSecurityLevel = 192
 		algProps.NISTQuantumSecurityLevel = 3
 		oid = "2.16.840.1.101.3.4.4.2"
+	case strings.Contains(upper, "SNTRUP761"):
+		algProps.Primitive = "kem"
+		algProps.ParameterSetIdentifier = "761"
+		algProps.CryptoFunctions = []string{"encapsulate", "decapsulate", "keygen"}
+		algProps.ClassicalSecurityLevel = 192
+		algProps.NISTQuantumSecurityLevel = 3
 	case strings.Contains(upper, "ML-KEM-1024"), strings.Contains(upper, "MLKEM1024"):
 		algProps.Primitive = "kem"
 		algProps.ParameterSetIdentifier = "1024"

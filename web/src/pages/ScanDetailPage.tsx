@@ -51,7 +51,15 @@ export const ScanDetailPage: React.FC<Props> = ({ run, onBack }) => {
             <h2 className="font-mono text-xl font-bold text-white">
               {run.hostname}:{run.port || 443}
             </h2>
+            <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-xs uppercase text-cyan-300">
+              {run.exposure || 'public'} · {run.protocol || 'tls'}
+            </span>
             <PostureBadge posture={run.pqc_assessment.overall_posture} />
+            {run.agility_assessment?.grade && (
+              <span className="rounded-full border border-violet-500/40 bg-violet-500/15 px-2.5 py-0.5 font-mono text-xs font-bold text-violet-200">
+                Agility {run.agility_assessment.grade} ({run.agility_assessment.score}/100)
+              </span>
+            )}
           </div>
           <p className="max-w-3xl text-sm text-slate-300">{run.pqc_assessment.overall_summary}</p>
           <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
@@ -99,6 +107,93 @@ export const ScanDetailPage: React.FC<Props> = ({ run, onBack }) => {
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {/* 5-Dimension Enterprise Crypto-Agility Scorecard */}
+      {run.agility_assessment && run.agility_assessment.dimensions?.length > 0 && (
+        <div className="rounded-xl border border-violet-500/30 bg-slate-900/80 p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-white">
+                Enterprise Crypto-Agility Scorecard — Grade {run.agility_assessment.grade} ({run.agility_assessment.score}/100)
+              </h3>
+              <p className="text-xs text-slate-400">{run.agility_assessment.summary}</p>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-5">
+            {run.agility_assessment.dimensions.map((d) => (
+              <div key={d.name} className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-slate-200">{d.name}</span>
+                  <span className="font-mono font-bold text-cyan-300">
+                    {d.score}/{d.max}
+                  </span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                  <div
+                    className={`h-full rounded-full ${
+                      d.status === 'strong'
+                        ? 'bg-emerald-400'
+                        : d.status === 'moderate'
+                        ? 'bg-amber-400'
+                        : 'bg-rose-400'
+                    }`}
+                    style={{ width: `${Math.round((d.score / Math.max(1, d.max)) * 100)}%` }}
+                  />
+                </div>
+                <p className="text-[11px] text-slate-400">{d.summary}</p>
+              </div>
+            ))}
+          </div>
+          {(run.agility_assessment.blockers || []).length > 0 && (
+            <div className="rounded-lg border border-rose-500/30 bg-rose-950/20 px-3 py-2 text-xs text-rose-200">
+              <strong>Migration Blockers:</strong> {run.agility_assessment.blockers?.join(' • ')}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* mTLS & SSH Enterprise Protocol Insights */}
+      {run.probes.some((p) => p.mtls_details || p.ssh_details) && (
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          {run.probes
+            .filter((p) => p.mtls_details)
+            .slice(0, 1)
+            .map((p) => (
+              <div key={p.id} className="rounded-xl border border-cyan-500/30 bg-slate-900/70 p-4 text-xs space-y-2">
+                <div className="font-semibold text-cyan-300">Mutual TLS (mTLS) CertificateRequest Detected</div>
+                <div className="flex flex-wrap gap-3 text-slate-300">
+                  <span>Required: <strong>{p.mtls_details?.required ? 'YES' : 'Optional'}</strong></span>
+                  <span>Authenticated: <strong>{p.mtls_details?.authenticated ? 'YES' : 'No'}</strong></span>
+                  <span>Accepts ML-DSA Client Certs: <strong>{p.mtls_details?.accepts_pqc_client_sig ? 'YES' : 'No'}</strong></span>
+                </div>
+                {(p.mtls_details?.acceptable_cas || []).length > 0 && (
+                  <div className="font-mono text-[11px] text-slate-400">
+                    Acceptable CAs: {p.mtls_details?.acceptable_cas?.join(' | ')}
+                  </div>
+                )}
+              </div>
+            ))}
+          {run.probes
+            .filter((p) => p.ssh_details)
+            .slice(0, 1)
+            .map((p) => (
+              <div key={p.id} className="rounded-xl border border-violet-500/30 bg-slate-900/70 p-4 text-xs space-y-2">
+                <div className="font-semibold text-violet-300">SSH-2.0 KEXINIT Inspection — {p.ssh_details?.server_banner}</div>
+                <div className="text-slate-300">
+                  PQC KEX Offered:{' '}
+                  <span className="font-mono text-emerald-300">
+                    {p.ssh_details?.pqc_kex_offered?.length ? p.ssh_details.pqc_kex_offered.join(', ') : 'None (Classical Only)'}
+                  </span>
+                </div>
+                {(p.ssh_details?.weak_algs_offered || []).length > 0 && (
+                  <div className="text-rose-300 font-mono text-[11px]">
+                    Weak Algorithms Advertised: {p.ssh_details?.weak_algs_offered?.join(', ')}
+                  </div>
+                )}
+              </div>
+            ))}
         </div>
       )}
 
@@ -177,7 +272,13 @@ export const ScanDetailPage: React.FC<Props> = ({ run, onBack }) => {
             <MetaBox label="TLS Handshake Signature" value={auth.server_signature_scheme || '-'} mono />
             <MetaBox
               label="CT & Trust"
-              value={`${auth.chain_trusted ? 'Trusted' : 'Untrusted'} • ${auth.ct_compliant ? `CT OK (${auth.ct_distinct_operators} ops)` : 'CT Fail'}`}
+              value={`${auth.chain_trusted ? `Trusted (${auth.trust_source || 'roots'})` : 'Untrusted'} • ${
+                auth.ct_not_applicable
+                  ? 'Private PKI (CT N/A)'
+                  : auth.ct_compliant
+                  ? `CT OK (${auth.ct_distinct_operators} ops)`
+                  : 'CT Fail'
+              }`}
             />
           </div>
 
@@ -223,10 +324,18 @@ export const ScanDetailPage: React.FC<Props> = ({ run, onBack }) => {
                       className={`inline-flex items-center rounded px-2 py-0.5 text-[11px] font-semibold ${
                         p.transport === 'quic_http3'
                           ? 'bg-violet-500/15 text-violet-300 border border-violet-500/30'
+                          : p.transport === 'ssh'
+                          ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                          : p.transport.startsWith('starttls_')
+                          ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
                           : 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
                       }`}
                     >
-                      {p.transport === 'quic_http3' ? 'QUIC/H3' : 'TCP TLS'}
+                      {p.transport === 'quic_http3'
+                        ? 'QUIC/H3'
+                        : p.transport === 'tcp_tls'
+                        ? 'TCP TLS'
+                        : p.transport.toUpperCase()}
                     </span>
                   </td>
                   <td className="px-3 py-2.5 text-slate-300">{p.remote_ip}</td>

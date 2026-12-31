@@ -29,7 +29,11 @@ Most certificate and TLS scanners only probe TCP port 443 and stop at X.509 meta
 | **5** | **Multi-Issuer & Certificate Rotation Detection** | Detects multi-CA edge deployments across IPs/transports (e.g., CDN split-CA serving), and distinguishes **key rotation** (`cert_sha256` + `spki_sha256` both changed) from **key reuse** (`cert_sha256` changed, `spki_sha256` unchanged). |
 | **6** | **Certificate Transparency Monitoring** | Full RFC 6962 binary SCT decoding across all 3 delivery channels (X.509 embedded OID `1.3.6.1.4.1.11129.2.4.2`, TLS extension, and OCSP stapling), Chrome/Apple CT policy verification, plus an active `crt.sh` CT log monitor flagging unexpected CAs and shadow subdomains. |
 | **7** | **Cryptographic Bill of Materials (CBOM)** | Per-target and enterprise portfolio-wide **CycloneDX 1.6 CBOM** JSON export modeling services, TCP/QUIC protocols, algorithms with `classicalSecurityLevel` & `nistQuantumSecurityLevel`, X.509 certificates, and dependency graphs. |
-| **8** | **Separate PQC Assessments (Confidentiality vs. Authentication)** | Independent 0–100 scorecards and classifications for **Confidentiality / Key Establishment (HNDL Protection)** and **Authentication / Identity (TLS Handshake Signature & X.509 Chain)** — preventing false "quantum-safe" claims. |
+| **8** | **Separate PQC Assessments (Confidentiality vs. Authentication)** | Independent 0–100 scorecards and classifications for **Confidentiality / Key Establishment (HNDL Protection)** and **Authentication / Identity (TLS/SSH Handshake Signature & X.509 Chain)** — preventing false "quantum-safe" claims. |
+| **9** | **Enterprise Internal Crypto-Agility & Private PKI** | Dedicated `internal` vs `public` PKI mode with custom Enterprise Root/Intermediate CA bundles (rejects private keys), zero public-CT penalty or `crt.sh` leakage for internal hosts, and a **5-Dimension Crypto-Agility Score (`A+`–`F`, 0–100)**. |
+| **10** | **mTLS, STARTTLS (PostgreSQL/SMTP/LDAP/MySQL) & SSH-2.0** | Detects mTLS `CertificateRequest` & Acceptable CAs (including ML-DSA client-sig support), supports zero-secret `file:`/`env:` mTLS client profiles, negotiates real wire STARTTLS upgrades, and inspects SSH-2.0 `SSH_MSG_KEXINIT` for `mlkem768x25519-sha256` & weak algorithms. |
+| **11** | **Internal CIDR Discovery, Bulk Import & Blast Radius** | Bounded IPv4 CIDR subnet discovery (`/22` max), bulk CMDB/K8s target import, and CA / Owner Team / Environment / Protocol blast-radius analytics. |
+| **12** | **SSRF Guardrails & RBAC Auth** | DNS-rebinding-safe SSRF & cloud-metadata blocking (`169.254.169.254`, `fd00:ec2::254`), `KEYPATH_ALLOWED_CIDRS` scoping, and optional API Key or HS256 JWT RBAC (`viewer`, `operator`, `admin`). |
 
 ---
 
@@ -59,7 +63,20 @@ docker compose -f deploy/docker-compose.yml up --build -d
 ### Option 2 — Standalone CLI (Zero Dependencies)
 
 ```bash
+# Public dual-transport scan + CycloneDX 1.6 CBOM
 go run ./cmd/cli scan www.amazon.in --depth standard --cbom amazon.cbom.json
+
+# Internal Enterprise Private PKI + mTLS + PostgreSQL STARTTLS scan
+go run ./cmd/cli scan payments-db.corp.local:5432 \
+  --exposure internal --protocol postgres \
+  --ca-bundle /etc/pki/corp-root.pem \
+  --owner payments-core
+
+# Internal SSH-2.0 PQC KEX (mlkem768x25519-sha256) assessment
+go run ./cmd/cli scan bastion-01.corp.local:22 --exposure internal --protocol ssh
+
+# Internal subnet CIDR discovery sweep (SSRF-guarded)
+go run ./cmd/cli discover 10.20.0.0/24 --ports 443,8443,6443,5432,636,389,22
 ```
 
 Example output:
@@ -108,6 +125,12 @@ cd web && npm install && npm run dev
 | `POST` | `/api/v1/drift/{id}/ack` | Acknowledge a drift event |
 | `GET` | `/api/v1/targets/{id}/cbom` | Target-scoped CycloneDX 1.6 CBOM JSON |
 | `GET` | `/api/v1/cbom/export` | Portfolio-wide CycloneDX 1.6 CBOM JSON (`?download=true`) |
+| `GET` / `POST` / `DELETE` | `/api/v1/ca-bundles` | Manage Enterprise Private PKI Root/Intermediate CA bundles (Admin) |
+| `GET` / `POST` / `DELETE` | `/api/v1/mtls-profiles` | Manage zero-secret `file:`/`env:` mTLS client profiles (Admin) |
+| `POST` | `/api/v1/discovery/cidr` | Bounded internal CIDR discovery sweep + auto-registration (Operator) |
+| `POST` | `/api/v1/targets/bulk` | Bulk import CMDB/Kubernetes internal endpoints (Operator) |
+| `GET` | `/api/v1/analytics/blast-radius` | CA, Owner Team, Environment & Protocol migration blast-radius report |
+| `GET` | `/api/v1/security/policy` | Active RBAC mode, caller role & SSRF/CIDR guardrail summary |
 | `GET` | `/api/v1/events/stream` | Real-time Server-Sent Events backed by PostgreSQL `LISTEN/NOTIFY` |
 | `GET` | `/metrics` | Prometheus metrics (`keypath_scans_total`, `keypath_probe_duration_seconds`, `keypath_drift_events_total`) |
 

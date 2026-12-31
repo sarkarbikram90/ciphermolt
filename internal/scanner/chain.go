@@ -10,8 +10,20 @@ import (
 	"github.com/sarkarbikram90/keypath-discovery/internal/domain"
 )
 
-// AnalyzeChain performs deep X.509 certificate chain verification and structural diagnostics.
+// AnalyzeChain performs deep X.509 certificate chain verification against the OS system trust store.
 func AnalyzeChain(peerCerts []*x509.Certificate, sni string, now time.Time) (domain.ChainAnalysis, []domain.CertificateRecord) {
+	return AnalyzeChainWithRoots(peerCerts, sni, nil, "", now)
+}
+
+// AnalyzeChainWithRoots performs deep X.509 chain verification against both the OS system roots
+// and an optional Enterprise Private PKI custom CA bundle.
+func AnalyzeChainWithRoots(
+	peerCerts []*x509.Certificate,
+	sni string,
+	customRoots *x509.CertPool,
+	caBundleName string,
+	now time.Time,
+) (domain.ChainAnalysis, []domain.CertificateRecord) {
 	analysis := domain.ChainAnalysis{
 		PresentedDepth: len(peerCerts),
 		Links:          make([]domain.ChainLink, 0, len(peerCerts)),
@@ -20,6 +32,7 @@ func AnalyzeChain(peerCerts []*x509.Certificate, sni string, now time.Time) (dom
 
 	if len(peerCerts) == 0 {
 		analysis.VerifyError = "peer presented no certificates"
+		analysis.TrustSource = "untrusted"
 		analysis.Issues = append(analysis.Issues, "Peer presented an empty certificate chain")
 		return analysis, nil
 	}
@@ -103,17 +116,52 @@ func AnalyzeChain(peerCerts []*x509.Certificate, sni string, now time.Time) (dom
 		analysis.Issues = append(analysis.Issues, "Server transmitted a self-signed Root CA certificate on the wire (adds handshake overhead)")
 	}
 
-	// Verify against system root store.
-	opts := x509.VerifyOptions{
-		DNSName:       sni,
-		Intermediates: intermediates,
-		CurrentTime:   now,
-		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	// 1. Try custom Enterprise Private PKI CA bundle first when configured.
+	var chains [][]*x509.Certificate
+	var err error
+	trustSource := "system_roots"
+
+	if customRoots != nil {
+		customOpts := x509.VerifyOptions{
+			DNSName:       sni,
+			Roots:         customRoots,
+			Intermediates: intermediates,
+			CurrentTime:   now,
+			KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}
+		if cChains, cErr := peerCerts[0].Verify(customOpts); cErr == nil {
+			chains = cChains
+			if caBundleName != "" {
+				trustSource = "enterprise_ca_bundle:" + caBundleName
+			} else {
+				trustSource = "enterprise_ca_bundle"
+			}
+		} else {
+			// Fall back to system trust store so hybrid/public endpoints still verify even if a global CA file is loaded.
+			sysOpts := x509.VerifyOptions{
+				DNSName:       sni,
+				Intermediates: intermediates,
+				CurrentTime:   now,
+				KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			}
+			chains, err = peerCerts[0].Verify(sysOpts)
+			if err != nil {
+				err = cErr // Report the Enterprise CA verification error primarily
+			}
+		}
+	} else {
+		opts := x509.VerifyOptions{
+			DNSName:       sni,
+			Intermediates: intermediates,
+			CurrentTime:   now,
+			KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}
+		chains, err = peerCerts[0].Verify(opts)
 	}
 
-	chains, err := peerCerts[0].Verify(opts)
 	if err != nil {
 		analysis.Trusted = false
+		analysis.TrustSource = "untrusted"
 		analysis.VerifyError = err.Error()
 		if strings.Contains(strings.ToLower(err.Error()), "unknown authority") && len(peerCerts) == 1 && !bytes.Equal(peerCerts[0].RawSubject, peerCerts[0].RawIssuer) {
 			analysis.IncompleteChain = true
@@ -122,6 +170,7 @@ func AnalyzeChain(peerCerts []*x509.Certificate, sni string, now time.Time) (dom
 		analysis.Issues = append(analysis.Issues, fmt.Sprintf("Trust verification failed: %s", err.Error()))
 	} else {
 		analysis.Trusted = true
+		analysis.TrustSource = trustSource
 		analysis.VerifiedPathCount = len(chains)
 		verifiedSubjects := make([][]string, 0, len(chains))
 		for _, ch := range chains {

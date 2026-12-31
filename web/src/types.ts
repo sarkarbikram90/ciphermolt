@@ -1,4 +1,54 @@
-export type Transport = 'tcp_tls' | 'quic_http3';
+export type Transport =
+  | 'tcp_tls'
+  | 'quic_http3'
+  | 'starttls_postgres'
+  | 'starttls_smtp'
+  | 'starttls_ldap'
+  | 'starttls_mysql'
+  | 'ssh';
+
+export type Exposure = 'public' | 'internal';
+export type Protocol = 'tls' | 'postgres' | 'smtp' | 'ldap' | 'mysql' | 'ssh';
+export type Criticality = 'low' | 'medium' | 'high' | 'critical';
+
+export interface CABundle {
+  id: string;
+  name: string;
+  description: string;
+  cert_count: number;
+  subjects: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MTLSProfile {
+  id: string;
+  name: string;
+  description: string;
+  cert_source: string;
+  key_source_redacted?: string;
+  subject_cn: string;
+  issuer_cn: string;
+  not_after?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SecurityPolicyInfo {
+  auth_mode: string;
+  principal: {
+    subject: string;
+    role: string;
+    auth_method: string;
+  };
+  network_policy: {
+    enabled: boolean;
+    block_cloud_metadata: boolean;
+    allow_private_ips: boolean;
+    allowed_cidrs: string[];
+    blocked_cidrs: string[];
+  };
+}
 
 export interface ScanSummary {
   scan_run_id: string;
@@ -13,6 +63,8 @@ export interface ScanSummary {
   conf_pqc_score: number;
   auth_pqc_status: string;
   auth_pqc_score: number;
+  agility_score: number;
+  agility_grade: string;
   overall_pqc_posture: string;
   observed_issuers: string[];
   primary_kex?: string;
@@ -24,6 +76,13 @@ export interface Target {
   hostname: string;
   port: number;
   sni: string;
+  exposure: Exposure;
+  protocol: Protocol;
+  ca_bundle_id?: string;
+  mtls_profile_id?: string;
+  owner_team: string;
+  environment: string;
+  criticality: Criticality;
   tags: string[];
   expected_issuers: string[];
   enable_tcp: boolean;
@@ -119,6 +178,7 @@ export interface ChainLink {
 
 export interface ChainAnalysis {
   trusted: boolean;
+  trust_source?: string;
   verify_error?: string;
   presented_depth: number;
   verified_path_count: number;
@@ -148,6 +208,28 @@ export interface GroupProbeResult {
   error?: string;
 }
 
+export interface MTLSDetails {
+  requested: boolean;
+  required: boolean;
+  authenticated: boolean;
+  profile_used?: string;
+  acceptable_cas?: string[];
+  client_signature_schemes?: string[];
+  accepts_pqc_client_sig: boolean;
+}
+
+export interface SSHDetails {
+  server_banner: string;
+  kex_algorithms: string[];
+  host_key_algorithms: string[];
+  ciphers_c2s: string[];
+  ciphers_s2c: string[];
+  macs_c2s: string[];
+  macs_s2c: string[];
+  pqc_kex_offered: string[];
+  weak_algs_offered: string[];
+}
+
 export interface TransportProbe {
   id: string;
   scan_run_id: string;
@@ -158,6 +240,7 @@ export interface TransportProbe {
   port: number;
   reachable: boolean;
   handshake_ms: number;
+  starttls_supported?: boolean;
   tls_version: string;
   cipher_suite: string;
   cipher_aead_bits: number;
@@ -173,7 +256,13 @@ export interface TransportProbe {
   ocsp_stapled: boolean;
   ocsp_status: string;
   trusted: boolean;
+  trust_source?: string;
   verify_error?: string;
+  mtls_requested: boolean;
+  mtls_required: boolean;
+  mtls_authenticated: boolean;
+  mtls_details?: MTLSDetails;
+  ssh_details?: SSHDetails;
   leaf_cert_sha256?: string;
   chain_sha256_order?: string[];
   chain_analysis: ChainAnalysis;
@@ -210,11 +299,15 @@ export interface AuthenticationAssessment {
   leaf_signature_algorithm?: string;
   chain_fully_classical: boolean;
   chain_trusted: boolean;
+  trust_source?: string;
+  private_pki: boolean;
+  ct_not_applicable: boolean;
   ct_compliant: boolean;
   ct_distinct_operators: number;
   cert_lifetime_days: number;
   cab_lifetime_status: string;
   agility_ready_for_2027: boolean;
+  mtls_detected: boolean;
   findings: string[];
   recommendations: string[];
 }
@@ -225,6 +318,23 @@ export interface DualPlanePQCAssessment {
   confidentiality: ConfidentialityAssessment;
   authentication: AuthenticationAssessment;
   evaluated_at: string;
+}
+
+export interface AgilityDimension {
+  name: string;
+  score: number;
+  max: number;
+  status: 'strong' | 'moderate' | 'weak';
+  summary: string;
+}
+
+export interface CryptoAgilityAssessment {
+  score: number;
+  grade: string;
+  summary: string;
+  dimensions: AgilityDimension[];
+  blockers?: string[];
+  recommendations?: string[];
 }
 
 export interface DriftEvent {
@@ -250,6 +360,8 @@ export interface ScanRun {
   target_id: string;
   hostname?: string;
   port?: number;
+  exposure: Exposure;
+  protocol: Protocol;
   trigger_source: string;
   status: string;
   started_at: string;
@@ -266,6 +378,7 @@ export interface ScanRun {
   observed_issuers: string[];
   ct_compliant: boolean;
   pqc_assessment: DualPlanePQCAssessment;
+  agility_assessment?: CryptoAgilityAssessment;
   probes: TransportProbe[];
   certificates?: CertificateRecord[];
   drift_events?: DriftEvent[];
@@ -289,8 +402,46 @@ export interface CTLogEntry {
   discovered_at: string;
 }
 
+export interface DiscoveredService {
+  ip: string;
+  hostname?: string;
+  port: number;
+  protocol: Protocol;
+  latency_ms: number;
+  registered: boolean;
+  target_id?: string;
+}
+
+export interface BlastRadiusGroup {
+  key: string;
+  total_targets: number;
+  critical_targets: number;
+  internal_targets: number;
+  public_targets: number;
+  avg_agility_score: number;
+  avg_conf_pqc_score: number;
+  owner_teams: string[];
+  environments: string[];
+  protocols: string[];
+  sample_hostnames: string[];
+}
+
+export interface BlastRadiusReport {
+  generated_at: string;
+  total_endpoints: number;
+  internal_count: number;
+  public_count: number;
+  unowned_count: number;
+  by_issuer_ca: BlastRadiusGroup[];
+  by_owner_team: BlastRadiusGroup[];
+  by_environment: BlastRadiusGroup[];
+  by_protocol: BlastRadiusGroup[];
+}
+
 export interface DashboardOverview {
   total_targets: number;
+  internal_targets: number;
+  public_targets: number;
   total_certificates: number;
   total_scans_24h: number;
   unacknowledged_drift_events: number;
@@ -302,11 +453,13 @@ export interface DashboardOverview {
   ct_non_compliant_count: number;
   avg_confidentiality_pqc_score: number;
   avg_authentication_pqc_score: number;
+  avg_crypto_agility_score: number;
   posture_breakdown: Record<string, number>;
   confidentiality_breakdown: Record<string, number>;
   authentication_breakdown: Record<string, number>;
   issuer_distribution: Record<string, number>;
   key_algorithm_distribution: Record<string, number>;
+  protocol_distribution: Record<string, number>;
   recent_drift_events: DriftEvent[];
 }
 

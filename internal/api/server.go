@@ -20,22 +20,24 @@ import (
 	"github.com/sarkarbikram90/keypath-discovery/internal/cbom"
 	"github.com/sarkarbikram90/keypath-discovery/internal/domain"
 	"github.com/sarkarbikram90/keypath-discovery/internal/scanner"
+	"github.com/sarkarbikram90/keypath-discovery/internal/security"
 	"github.com/sarkarbikram90/keypath-discovery/internal/store"
 	"github.com/sarkarbikram90/keypath-discovery/internal/telemetry"
 )
 
-// Server wires HTTP routes, middleware, SSE real-time events, and Prometheus metrics.
+// Server wires HTTP routes, RBAC auth, SSRF guardrails, SSE real-time events, and Prometheus metrics.
 type Server struct {
 	repo        store.Repository
 	engine      *scanner.Engine
 	ctMonitor   *scanner.CTMonitor
+	auth        *security.Authenticator
 	corsOrigins map[string]struct{}
 	rateLimit   int
 	logger      *slog.Logger
 	router      *chi.Mux
 }
 
-// NewServer constructs a production HTTP handler for Keypath Discovery.
+// NewServer constructs a production HTTP handler with optional RBAC authentication.
 func NewServer(
 	repo store.Repository,
 	engine *scanner.Engine,
@@ -43,6 +45,7 @@ func NewServer(
 	corsOrigins []string,
 	rateLimitPerMin int,
 	logger *slog.Logger,
+	auth ...*security.Authenticator,
 ) *Server {
 	if logger == nil {
 		logger = slog.Default()
@@ -55,10 +58,18 @@ func NewServer(
 		originSet[o] = struct{}{}
 	}
 
+	var authenticator *security.Authenticator
+	if len(auth) > 0 && auth[0] != nil {
+		authenticator = auth[0]
+	} else {
+		authenticator, _ = security.NewAuthenticator(security.AuthConfig{Mode: "none"}, logger)
+	}
+
 	s := &Server{
 		repo:        repo,
 		engine:      engine,
 		ctMonitor:   ctMonitor,
+		auth:        authenticator,
 		corsOrigins: originSet,
 		rateLimit:   rateLimitPerMin,
 		logger:      logger,
@@ -80,38 +91,58 @@ func (s *Server) buildRouter() *chi.Mux {
 	r.Use(s.corsMiddleware)
 	r.Use(s.loggingAndMetricsMiddleware)
 	r.Use(newIPRateLimiter(s.rateLimit))
+	r.Use(s.auth.AuthenticateMiddleware)
 
 	// Operational endpoints
 	r.Get("/healthz", s.handleHealth)
 	r.Get("/readyz", s.handleReady)
 	r.Handle("/metrics", promhttp.Handler())
 
-	// Versioned REST + SSE API
+	// Versioned REST + SSE API with RBAC enforcement
 	r.Route("/api/v1", func(api chi.Router) {
-		api.Get("/dashboard", s.handleDashboard)
+		requireViewer := s.auth.RequireRole(security.RoleViewer)
+		requireOperator := s.auth.RequireRole(security.RoleOperator)
+		requireAdmin := s.auth.RequireRole(security.RoleAdmin)
 
-		api.Get("/targets", s.handleListTargets)
-		api.Post("/targets", s.handleCreateTarget)
-		api.Get("/targets/{id}", s.handleGetTarget)
-		api.Patch("/targets/{id}", s.handleUpdateTarget)
-		api.Delete("/targets/{id}", s.handleDeleteTarget)
-		api.Post("/targets/{id}/scan", s.handleTriggerTargetScan)
-		api.Post("/targets/{id}/ct-sync", s.handleTriggerCTSync)
-		api.Get("/targets/{id}/scans", s.handleListTargetScans)
-		api.Get("/targets/{id}/ct", s.handleListTargetCT)
-		api.Get("/targets/{id}/cbom", s.handleGetTargetCBOM)
+		// Read-only views (Viewer+)
+		api.With(requireViewer).Get("/dashboard", s.handleDashboard)
+		api.With(requireViewer).Get("/security/policy", s.handleSecurityPolicy)
+		api.With(requireViewer).Get("/analytics/blast-radius", s.handleBlastRadius)
 
-		api.Post("/scans/instant", s.handleInstantScan)
-		api.Get("/scans/{id}", s.handleGetScanRun)
+		api.With(requireViewer).Get("/targets", s.handleListTargets)
+		api.With(requireOperator).Post("/targets", s.handleCreateTarget)
+		api.With(requireOperator).Post("/targets/bulk", s.handleBulkImportTargets)
+		api.With(requireViewer).Get("/targets/{id}", s.handleGetTarget)
+		api.With(requireOperator).Patch("/targets/{id}", s.handleUpdateTarget)
+		api.With(requireAdmin).Delete("/targets/{id}", s.handleDeleteTarget)
+		api.With(requireOperator).Post("/targets/{id}/scan", s.handleTriggerTargetScan)
+		api.With(requireOperator).Post("/targets/{id}/ct-sync", s.handleTriggerCTSync)
+		api.With(requireViewer).Get("/targets/{id}/scans", s.handleListTargetScans)
+		api.With(requireViewer).Get("/targets/{id}/ct", s.handleListTargetCT)
+		api.With(requireViewer).Get("/targets/{id}/cbom", s.handleGetTargetCBOM)
 
-		api.Get("/certificates", s.handleListCertificates)
-		api.Get("/certificates/{sha256}", s.handleGetCertificate)
+		api.With(requireOperator).Post("/scans/instant", s.handleInstantScan)
+		api.With(requireViewer).Get("/scans/{id}", s.handleGetScanRun)
 
-		api.Get("/drift", s.handleListDrift)
-		api.Post("/drift/{id}/ack", s.handleAckDrift)
+		api.With(requireOperator).Post("/discovery/cidr", s.handleCIDRDiscovery)
 
-		api.Get("/cbom/export", s.handleExportPortfolioCBOM)
-		api.Get("/events/stream", s.handleEventStream)
+		// Enterprise Private PKI CA Bundles & Zero-Secret mTLS Profiles
+		api.With(requireViewer).Get("/ca-bundles", s.handleListCABundles)
+		api.With(requireAdmin).Post("/ca-bundles", s.handleCreateCABundle)
+		api.With(requireAdmin).Delete("/ca-bundles/{id}", s.handleDeleteCABundle)
+
+		api.With(requireViewer).Get("/mtls-profiles", s.handleListMTLSProfiles)
+		api.With(requireAdmin).Post("/mtls-profiles", s.handleCreateMTLSProfile)
+		api.With(requireAdmin).Delete("/mtls-profiles/{id}", s.handleDeleteMTLSProfile)
+
+		api.With(requireViewer).Get("/certificates", s.handleListCertificates)
+		api.With(requireViewer).Get("/certificates/{sha256}", s.handleGetCertificate)
+
+		api.With(requireViewer).Get("/drift", s.handleListDrift)
+		api.With(requireOperator).Post("/drift/{id}/ack", s.handleAckDrift)
+
+		api.With(requireViewer).Get("/cbom/export", s.handleExportPortfolioCBOM)
+		api.With(requireViewer).Get("/events/stream", s.handleEventStream)
 	})
 
 	return r
@@ -151,19 +182,26 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 
 type createTargetReq struct {
-	Hostname            string            `json:"hostname"`
-	Port                int               `json:"port"`
-	SNI                 string            `json:"sni"`
-	Tags                []string          `json:"tags"`
-	ExpectedIssuers     []string          `json:"expected_issuers"`
-	EnableTCP           *bool             `json:"enable_tcp"`
-	EnableQUIC          *bool             `json:"enable_quic"`
-	EnableCT            *bool             `json:"enable_ct"`
-	ProbeDepth          domain.ProbeDepth `json:"probe_depth"`
-	SampleCount         int               `json:"sample_count"`
-	ScanIntervalSeconds int               `json:"scan_interval_seconds"`
-	ScanNow             bool              `json:"scan_now"`
-	SyncScan            bool              `json:"sync_scan"`
+	Hostname            string             `json:"hostname"`
+	Port                int                `json:"port"`
+	SNI                 string             `json:"sni"`
+	Exposure            domain.Exposure    `json:"exposure"`
+	Protocol            domain.Protocol    `json:"protocol"`
+	CABundleID          *uuid.UUID         `json:"ca_bundle_id"`
+	MTLSProfileID       *uuid.UUID         `json:"mtls_profile_id"`
+	OwnerTeam           string             `json:"owner_team"`
+	Environment         string             `json:"environment"`
+	Criticality         domain.Criticality `json:"criticality"`
+	Tags                []string           `json:"tags"`
+	ExpectedIssuers     []string           `json:"expected_issuers"`
+	EnableTCP           *bool              `json:"enable_tcp"`
+	EnableQUIC          *bool              `json:"enable_quic"`
+	EnableCT            *bool              `json:"enable_ct"`
+	ProbeDepth          domain.ProbeDepth  `json:"probe_depth"`
+	SampleCount         int                `json:"sample_count"`
+	ScanIntervalSeconds int                `json:"scan_interval_seconds"`
+	ScanNow             bool               `json:"scan_now"`
+	SyncScan            bool               `json:"sync_scan"`
 }
 
 func (s *Server) handleListTargets(w http.ResponseWriter, r *http.Request) {
@@ -186,26 +224,36 @@ func (s *Server) handleCreateTarget(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "hostname is required")
 		return
 	}
+
+	proto := req.Protocol
+	if proto == "" {
+		proto = domain.ProtocolTLS
+	}
 	port := req.Port
 	if port <= 0 {
-		port = 443
+		port = defaultPort(proto)
 	}
 	if port > 65535 {
 		writeError(w, http.StatusBadRequest, "port must be between 1 and 65535")
 		return
 	}
 
+	exposure := req.Exposure
+	if exposure == "" {
+		exposure = domain.ExposurePublic
+	}
+
 	enableTCP := true
 	if req.EnableTCP != nil {
 		enableTCP = *req.EnableTCP
 	}
-	enableQUIC := true
+	enableQUIC := proto == domain.ProtocolTLS
 	if req.EnableQUIC != nil {
-		enableQUIC = *req.EnableQUIC
+		enableQUIC = *req.EnableQUIC && proto == domain.ProtocolTLS
 	}
-	enableCT := true
+	enableCT := exposure == domain.ExposurePublic
 	if req.EnableCT != nil {
-		enableCT = *req.EnableCT
+		enableCT = *req.EnableCT && exposure == domain.ExposurePublic
 	}
 	depth := req.ProbeDepth
 	if depth != domain.ProbeDepthDeep {
@@ -224,6 +272,13 @@ func (s *Server) handleCreateTarget(w http.ResponseWriter, r *http.Request) {
 		Hostname:            host,
 		Port:                port,
 		SNI:                 sanitizeHostname(req.SNI),
+		Exposure:            exposure,
+		Protocol:            proto,
+		CABundleID:          req.CABundleID,
+		MTLSProfileID:       req.MTLSProfileID,
+		OwnerTeam:           req.OwnerTeam,
+		Environment:         req.Environment,
+		Criticality:         req.Criticality,
 		Tags:                req.Tags,
 		ExpectedIssuers:     req.ExpectedIssuers,
 		EnableTCP:           enableTCP,
@@ -244,7 +299,8 @@ func (s *Server) handleCreateTarget(w http.ResponseWriter, r *http.Request) {
 
 	var immediateRun *domain.ScanRun
 	if req.SyncScan {
-		immediateRun = s.engine.ScanTarget(r.Context(), created, "api_create_sync", nil)
+		pctx := s.resolveProbeContext(r.Context(), created)
+		immediateRun = s.engine.ScanTargetWithContext(r.Context(), created, "api_create_sync", nil, pctx)
 		_ = s.repo.SaveScanRun(r.Context(), immediateRun)
 		created, _ = s.repo.GetTarget(r.Context(), created.ID)
 	} else if req.ScanNow {
@@ -296,19 +352,47 @@ func (s *Server) handleUpdateTarget(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var patch struct {
-		Tags                *[]string          `json:"tags"`
-		ExpectedIssuers     *[]string          `json:"expected_issuers"`
-		EnableTCP           *bool              `json:"enable_tcp"`
-		EnableQUIC          *bool              `json:"enable_quic"`
-		EnableCT            *bool              `json:"enable_ct"`
-		ProbeDepth          *domain.ProbeDepth `json:"probe_depth"`
-		SampleCount         *int               `json:"sample_count"`
-		ScanIntervalSeconds *int               `json:"scan_interval_seconds"`
-		Enabled             *bool              `json:"enabled"`
+		Exposure            *domain.Exposure    `json:"exposure"`
+		Protocol            *domain.Protocol    `json:"protocol"`
+		CABundleID          *uuid.UUID          `json:"ca_bundle_id"`
+		MTLSProfileID       *uuid.UUID          `json:"mtls_profile_id"`
+		OwnerTeam           *string             `json:"owner_team"`
+		Environment         *string             `json:"environment"`
+		Criticality         *domain.Criticality `json:"criticality"`
+		Tags                *[]string           `json:"tags"`
+		ExpectedIssuers     *[]string           `json:"expected_issuers"`
+		EnableTCP           *bool               `json:"enable_tcp"`
+		EnableQUIC          *bool               `json:"enable_quic"`
+		EnableCT            *bool               `json:"enable_ct"`
+		ProbeDepth          *domain.ProbeDepth  `json:"probe_depth"`
+		SampleCount         *int                `json:"sample_count"`
+		ScanIntervalSeconds *int                `json:"scan_interval_seconds"`
+		Enabled             *bool               `json:"enabled"`
 	}
 	if err := decodeJSON(r, &patch); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if patch.Exposure != nil {
+		existing.Exposure = *patch.Exposure
+	}
+	if patch.Protocol != nil {
+		existing.Protocol = *patch.Protocol
+	}
+	if patch.CABundleID != nil {
+		existing.CABundleID = patch.CABundleID
+	}
+	if patch.MTLSProfileID != nil {
+		existing.MTLSProfileID = patch.MTLSProfileID
+	}
+	if patch.OwnerTeam != nil {
+		existing.OwnerTeam = *patch.OwnerTeam
+	}
+	if patch.Environment != nil {
+		existing.Environment = *patch.Environment
+	}
+	if patch.Criticality != nil {
+		existing.Criticality = *patch.Criticality
 	}
 	if patch.Tags != nil {
 		existing.Tags = *patch.Tags
@@ -378,10 +462,10 @@ func (s *Server) handleTriggerTargetScan(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Support ?sync=true for immediate inline scanning or default async queue execution.
 	if r.URL.Query().Get("sync") == "true" {
 		prev, _ := s.repo.GetLatestScanRun(r.Context(), id)
-		run := s.engine.ScanTarget(r.Context(), target, "manual_sync", prev)
+		pctx := s.resolveProbeContext(r.Context(), target)
+		run := s.engine.ScanTargetWithContext(r.Context(), target, "manual_sync", prev, pctx)
 		if err := s.repo.SaveScanRun(r.Context(), run); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -411,6 +495,10 @@ func (s *Server) handleTriggerCTSync(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if target.Exposure == domain.ExposureInternal {
+		writeError(w, http.StatusBadRequest, "public Certificate Transparency queries (crt.sh) are disabled for internal targets to prevent internal hostname leakage")
 		return
 	}
 
@@ -473,20 +561,27 @@ func (s *Server) handleListTargetCT(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---------------------------------------------------------------------------
-// Instant Ad-Hoc Dual-Transport Scan & Scan Detail
+// Instant Ad-Hoc Dual-Transport / STARTTLS / SSH Scan & Scan Detail
 // ---------------------------------------------------------------------------
 
 func (s *Server) handleInstantScan(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Hostname        string            `json:"hostname"`
-		Port            int               `json:"port"`
-		SNI             string            `json:"sni"`
-		EnableTCP       *bool             `json:"enable_tcp"`
-		EnableQUIC      *bool             `json:"enable_quic"`
-		ProbeDepth      domain.ProbeDepth `json:"probe_depth"`
-		SampleCount     int               `json:"sample_count"`
-		SaveTarget      bool              `json:"save_target"`
-		ExpectedIssuers []string          `json:"expected_issuers"`
+		Hostname        string             `json:"hostname"`
+		Port            int                `json:"port"`
+		SNI             string             `json:"sni"`
+		Exposure        domain.Exposure    `json:"exposure"`
+		Protocol        domain.Protocol    `json:"protocol"`
+		CABundleID      *uuid.UUID         `json:"ca_bundle_id"`
+		MTLSProfileID   *uuid.UUID         `json:"mtls_profile_id"`
+		OwnerTeam       string             `json:"owner_team"`
+		Environment     string             `json:"environment"`
+		Criticality     domain.Criticality `json:"criticality"`
+		EnableTCP       *bool              `json:"enable_tcp"`
+		EnableQUIC      *bool              `json:"enable_quic"`
+		ProbeDepth      domain.ProbeDepth  `json:"probe_depth"`
+		SampleCount     int                `json:"sample_count"`
+		SaveTarget      bool               `json:"save_target"`
+		ExpectedIssuers []string           `json:"expected_issuers"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -498,18 +593,27 @@ func (s *Server) handleInstantScan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "hostname is required")
 		return
 	}
+	proto := req.Protocol
+	if proto == "" {
+		proto = domain.ProtocolTLS
+	}
 	port := req.Port
 	if port <= 0 {
-		port = 443
+		port = defaultPort(proto)
+	}
+	exposure := req.Exposure
+	if exposure == "" {
+		exposure = domain.ExposurePublic
 	}
 	sni := sanitizeHostname(req.SNI)
 
-	enableTCP, enableQUIC := true, true
+	enableTCP := true
 	if req.EnableTCP != nil {
 		enableTCP = *req.EnableTCP
 	}
+	enableQUIC := proto == domain.ProtocolTLS
 	if req.EnableQUIC != nil {
-		enableQUIC = *req.EnableQUIC
+		enableQUIC = *req.EnableQUIC && proto == domain.ProtocolTLS
 	}
 	depth := req.ProbeDepth
 	if depth != domain.ProbeDepthDeep {
@@ -520,12 +624,19 @@ func (s *Server) handleInstantScan(w http.ResponseWriter, r *http.Request) {
 		samples = 1
 	}
 
-	// Upsert or reuse target so the scan integrates into inventory, drift history, and CBOM.
 	var target domain.Target
 	var prevRun *domain.ScanRun
 
 	if existing, err := s.repo.GetTargetByHostPort(r.Context(), host, port, sni); err == nil {
 		target = existing
+		target.Protocol = proto
+		target.Exposure = exposure
+		if req.CABundleID != nil {
+			target.CABundleID = req.CABundleID
+		}
+		if req.MTLSProfileID != nil {
+			target.MTLSProfileID = req.MTLSProfileID
+		}
 		target.EnableTCP = enableTCP
 		target.EnableQUIC = enableQUIC
 		target.ProbeDepth = depth
@@ -536,10 +647,17 @@ func (s *Server) handleInstantScan(w http.ResponseWriter, r *http.Request) {
 			Hostname:            host,
 			Port:                port,
 			SNI:                 sni,
+			Exposure:            exposure,
+			Protocol:            proto,
+			CABundleID:          req.CABundleID,
+			MTLSProfileID:       req.MTLSProfileID,
+			OwnerTeam:           req.OwnerTeam,
+			Environment:         req.Environment,
+			Criticality:         req.Criticality,
 			ExpectedIssuers:     req.ExpectedIssuers,
 			EnableTCP:           enableTCP,
 			EnableQUIC:          enableQUIC,
-			EnableCT:            true,
+			EnableCT:            exposure == domain.ExposurePublic,
 			ProbeDepth:          depth,
 			SampleCount:         samples,
 			ScanIntervalSeconds: 3600,
@@ -556,6 +674,13 @@ func (s *Server) handleInstantScan(w http.ResponseWriter, r *http.Request) {
 			Hostname:        host,
 			Port:            port,
 			SNI:             sni,
+			Exposure:        exposure,
+			Protocol:        proto,
+			CABundleID:      req.CABundleID,
+			MTLSProfileID:   req.MTLSProfileID,
+			OwnerTeam:       req.OwnerTeam,
+			Environment:     req.Environment,
+			Criticality:     req.Criticality,
 			ExpectedIssuers: req.ExpectedIssuers,
 			EnableTCP:       enableTCP,
 			EnableQUIC:      enableQUIC,
@@ -564,7 +689,8 @@ func (s *Server) handleInstantScan(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	run := s.engine.ScanTarget(r.Context(), target, "instant_api", prevRun)
+	pctx := s.resolveProbeContext(r.Context(), target)
+	run := s.engine.ScanTargetWithContext(r.Context(), target, "instant_api", prevRun, pctx)
 
 	if req.SaveTarget || prevRun != nil {
 		if err := s.repo.SaveScanRun(r.Context(), run); err != nil {
@@ -782,7 +908,7 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 				w.Header().Set("Vary", "Origin")
 			}
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Request-ID")
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -870,7 +996,7 @@ func newIPRateLimiter(perMin int) func(http.Handler) http.Handler {
 
 func decodeJSON(r *http.Request, dst any) error {
 	defer r.Body.Close()
-	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
+	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 2<<20))
 	dec.DisallowUnknownFields()
 	return dec.Decode(dst)
 }
