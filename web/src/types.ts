@@ -327,9 +327,30 @@ export interface Coverage {
   mixed: number;
   untrusted: number;
   paths: {
-    id: string; target_id: string; profile: string; transport: string; remote_ip?: string;
-    observed_at: string; expires_at: string; result: string; trust: string;
-    reasons?: string[]; fingerprints?: string[]; ct: string; lifetime: string;
+    id: string;
+    target_id: string;
+    profile: string;
+    transport: string;
+    remote_ip?: string;
+    observed_at: string;
+    expires_at: string;
+    result: string;
+    trust: string;
+    route?: string;
+    region?: string;
+    client_version?: string;
+    signatures?: {
+      probe_id: string;
+      method: string;
+      server: string;
+      issuer: string;
+      source: string;
+      at: string;
+    }[];
+    reasons?: string[];
+    fingerprints?: string[];
+    ct: string;
+    lifetime: string;
   }[];
 }
 

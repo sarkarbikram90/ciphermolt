@@ -250,8 +250,6 @@ func inferValidationLevel(cert *x509.Certificate, policyOIDs []string) string {
 	return "UNKNOWN"
 }
 
-// PublicValidity applies the subscriber limit by issuance date. The caller
-// uses NotBefore as a documented proxy when no issuance record is available.
 func validityDays(start, end time.Time) int {
 	elapsed := end.Sub(start)
 	if elapsed <= 0 {
@@ -259,6 +257,8 @@ func validityDays(start, end time.Time) int {
 	}
 	return int(1 + (elapsed-1)/(24*time.Hour))
 }
+
+// PublicValidity uses the issuance date. For standalone certificates NotBefore is the proxy.
 func PublicValidity(issued, end time.Time, ca bool) string {
 	if ca {
 		return "CA_CERT"

@@ -16,10 +16,8 @@ jobs:
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports:
-          - 5432
-        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
-    env:
-      KEYPATH_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres?sslmode=disable
+          - "5432/tcp"
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -29,6 +27,8 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Test with race detector
+        env:
+          KEYPATH_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
         run: go test -race -cover ./...
       - name: Build static binaries
         run: |
@@ -37,8 +37,16 @@ jobs:
           CGO_ENABLED=0 go build -o bin/keypath-cli ./cmd/cli
 
   frontend:
-    name: React TypeScript Build
-    runs-on: ubuntu-latest
+    name: React build and browser session
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - "5432/tcp"
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
     defaults:
       run:
         working-directory: web
@@ -61,8 +69,14 @@ jobs:
         with:
           python-version: '3.12'
       - name: Production authentication and event stream
+        env:
+          TEST_SESSION_DB: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
         run: |
           go build -o ../bin/keypath-api ../cmd/api
-          python -m pip install playwright==1.55.0
-          python -m playwright install --with-deps chromium
+          python -m pip install playwright==1.62.0
+          if command -v google-chrome >/dev/null; then
+            export TEST_CHROMIUM="$(command -v google-chrome)"
+          else
+            python -m playwright install --with-deps chromium
+          fi
           python tests/session.py

@@ -552,7 +552,7 @@ func saveScanTx(ctx context.Context, tx pgx.Tx, run *domain.ScanRun) error {
 				ocsp_stapled, ocsp_status, trusted, trust_source, verify_error,
 				mtls_requested, mtls_required, mtls_authenticated, mtls_details_json, ssh_details_json,
 				leaf_cert_sha256, chain_sha256_order, chain_analysis_json,
-				supported_groups_json, scts_json, error_message, probed_at
+				supported_groups_json, scts_json, error_message, probed_at, probe_region, probe_route, client_version, require_mtls
 			) VALUES (
 				$1,$2,$3,$4,$5,$6,$7,
 				$8,$9,$10,$11,$12,$13,
@@ -562,7 +562,7 @@ func saveScanTx(ctx context.Context, tx pgx.Tx, run *domain.ScanRun) error {
 				$23,$24,$25,$26,$27,
 				$28,$29,$30,$31,$32,
 				$33,$34,$35,
-				$36,$37,$38,$39
+				$36,$37,$38,$39,$40,$41,$42,$43
 			)
 		`,
 			p.ID, run.ID, run.TargetID, string(p.Transport), p.ProbeProfile, p.RemoteIP, p.Port,
@@ -573,7 +573,7 @@ func saveScanTx(ctx context.Context, tx pgx.Tx, run *domain.ScanRun) error {
 			p.OCSPStapled, p.OCSPStatus, p.Trusted, p.TrustSource, p.VerifyError,
 			p.MTLSRequested, p.MTLSRequired, p.MTLSAuthenticated, mtlsJSON, sshJSON,
 			leafRef, nonNilStrSlice(p.ChainSHA256Order), chainJSON,
-			groupsJSON, sctsJSON, p.ErrorMessage, p.ProbedAt,
+			groupsJSON, sctsJSON, p.ErrorMessage, p.ProbedAt, p.Region, p.Route, p.ClientVersion, p.RequireMTLS,
 		)
 		if err != nil {
 			return fmt.Errorf("insert transport_probe: %w", err)
@@ -816,7 +816,7 @@ func (s *PostgresStore) hydrateScanRunChildren(ctx context.Context, run *domain.
 			ocsp_stapled, ocsp_status, trusted, trust_source, verify_error,
 			mtls_requested, mtls_required, mtls_authenticated, mtls_details_json, ssh_details_json,
 			COALESCE(leaf_cert_sha256, ''), chain_sha256_order, chain_analysis_json,
-			supported_groups_json, scts_json, error_message, probed_at
+			supported_groups_json, scts_json, error_message, probed_at, probe_region, probe_route, client_version, require_mtls
 		FROM transport_probes
 		WHERE scan_run_id = $1
 		ORDER BY probe_profile ASC, transport ASC, remote_ip ASC
@@ -827,7 +827,7 @@ func (s *PostgresStore) hydrateScanRunChildren(ctx context.Context, run *domain.
 	defer rows.Close()
 
 	certSHASet := make(map[string]struct{})
-	var probes []domain.TransportProbe
+	probes := []domain.TransportProbe{}
 	for rows.Next() {
 		var p domain.TransportProbe
 		var chainJSON, groupsJSON, sctsJSON, mtlsJSON, sshJSON []byte
@@ -840,7 +840,7 @@ func (s *PostgresStore) hydrateScanRunChildren(ctx context.Context, run *domain.
 			&p.OCSPStapled, &p.OCSPStatus, &p.Trusted, &p.TrustSource, &p.VerifyError,
 			&p.MTLSRequested, &p.MTLSRequired, &p.MTLSAuthenticated, &mtlsJSON, &sshJSON,
 			&p.LeafCertSHA256, &p.ChainSHA256Order, &chainJSON,
-			&groupsJSON, &sctsJSON, &p.ErrorMessage, &p.ProbedAt,
+			&groupsJSON, &sctsJSON, &p.ErrorMessage, &p.ProbedAt, &p.Region, &p.Route, &p.ClientVersion, &p.RequireMTLS,
 		); err != nil {
 			return err
 		}

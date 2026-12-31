@@ -31,10 +31,17 @@ export function PathTable({ coverage: c }: { coverage: Coverage }) {
             {(c.paths || []).map((p) => (
               <tr key={p.id} className="border-t border-slate-800">
                 <td className="py-3 pr-3">
-                  <strong>{p.id}</strong> · {p.profile} · {p.transport} {p.remote_ip}
+                  <strong>{p.id}</strong> · {p.profile} {p.client_version} · {p.transport} {p.remote_ip}{' '}
+                  {p.route} {p.region}
                   {p.fingerprints?.map((fp) => (
                     <div key={fp} title={fp} className="font-mono text-slate-400">
                       {fp.slice(0, 16)}…
+                    </div>
+                  ))}
+                  {p.signatures?.map((sig) => (
+                    <div key={sig.probe_id} className="mt-1 text-slate-400">
+                      TLS {sig.server || 'unknown'} · {sig.method} ({sig.source}) · CA{' '}
+                      {sig.issuer || 'unknown'} · {new Date(sig.at).toLocaleString()}
                     </div>
                   ))}
                   {p.reasons?.map((why, i) => (

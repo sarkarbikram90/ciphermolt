@@ -379,6 +379,10 @@ type SSHDetails struct {
 
 // TransportProbe represents one TCP TLS, QUIC/HTTP/3, STARTTLS, or SSH handshake observation.
 type TransportProbe struct {
+	Region              string             `json:"region,omitempty"`
+	Route               string             `json:"route,omitempty"`
+	ClientVersion       string             `json:"client_version,omitempty"`
+	RequireMTLS         bool               `json:"require_mtls,omitempty"`
 	ID                  uuid.UUID          `json:"id"`
 	ScanRunID           uuid.UUID          `json:"scan_run_id"`
 	TargetID            uuid.UUID          `json:"target_id"`

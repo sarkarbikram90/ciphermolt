@@ -27,15 +27,19 @@ Most certificate and TLS scanners only probe TCP port 443 and stop at X.509 meta
 | **3** | **Hybrid Post-Quantum Negotiation Detection** | Native Go 1.27 RFC 10024 hybrid & pure PQC group negotiation + active capability matrix (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `MLKEM1024`) with TLS 1.3 `HelloRetryRequest` (HRR) penalty tracking. |
 | **4** | **Certificate Chain Analysis** | Always-capture peer chain inspection with explicit system root verification, ordered leaf → intermediate → root graph, missing-intermediate detection, root-on-wire flags, weak crypto checks, and soonest-expiring link tracking. |
 | **5** | **Multi-Issuer & Certificate Rotation Detection** | Detects multi-CA edge deployments across IPs/transports (e.g., CDN split-CA serving), and distinguishes **key rotation** (`cert_sha256` + `spki_sha256` both changed) from **key reuse** (`cert_sha256` changed, `spki_sha256` unchanged). |
-| **6** | **Certificate Transparency Monitoring** | Full RFC 6962 binary SCT decoding across all 3 delivery channels (X.509 embedded OID `1.3.6.1.4.1.11129.2.4.2`, TLS extension, and OCSP stapling), Chrome/Apple CT policy verification, plus an active `crt.sh` CT log monitor flagging unexpected CAs and shadow subdomains. |
+| **6** | **Certificate Transparency Monitoring** | Full RFC 6962 binary SCT decoding across all 3 delivery channels (X.509 embedded OID `1.3.6.1.4.1.11129.2.4.2`, TLS extension, and OCSP stapling), per-leaf SCT signature checks with a signed Chrome log list and a conservative CT policy, plus an active `crt.sh` CT log monitor flagging unexpected CAs and shadow subdomains. |
 | **7** | **Cryptographic Bill of Materials (CBOM)** | Per-target and enterprise portfolio-wide **CycloneDX 1.6 CBOM** JSON export modeling services, TCP/QUIC protocols, algorithms with `classicalSecurityLevel` & `nistQuantumSecurityLevel`, X.509 certificates, and dependency graphs. |
 | **8** | **Separate PQC Assessments (Confidentiality vs. Authentication)** | Independent 0–100 scorecards and classifications for **Confidentiality / Key Establishment (HNDL Protection)** and **Authentication / Identity (TLS/SSH Handshake Signature & X.509 Chain)** — preventing false "quantum-safe" claims. |
-| **9** | **Enterprise Internal Crypto-Agility & Private PKI** | Dedicated `internal` vs `public` PKI mode with custom Enterprise Root/Intermediate CA bundles (rejects private keys), zero public-CT penalty or `crt.sh` leakage for internal hosts, and a **5-Dimension Crypto-Agility Score (`A+`–`F`, 0–100)**. |
+| **9** | **Enterprise Internal Crypto-Agility & Private PKI** | Dedicated `internal` vs `public` PKI mode with custom Enterprise Root/Intermediate CA bundles (rejects private keys), zero public-CT penalty or `crt.sh` leakage for internal hosts, and a **five-dimension estimated readiness score (`A+`–`F`, 0–100)**. |
 | **10** | **mTLS, STARTTLS (PostgreSQL/SMTP/LDAP/MySQL) & SSH-2.0** | Detects mTLS `CertificateRequest` & Acceptable CAs (including ML-DSA client-sig support), supports zero-secret `file:`/`env:` mTLS client profiles, negotiates real wire STARTTLS upgrades, and inspects SSH-2.0 `SSH_MSG_KEXINIT` for `mlkem768x25519-sha256` & weak algorithms. |
 | **11** | **Internal CIDR Discovery, Bulk Import & Blast Radius** | Bounded IPv4 CIDR subnet discovery (`/22` max), bulk CMDB/K8s target import, and CA / Owner Team / Environment / Protocol blast-radius analytics. |
 | **12** | **SSRF Guardrails & RBAC Auth** | DNS-rebinding-safe SSRF & cloud-metadata blocking (`169.254.169.254`, `fd00:ec2::254`), `KEYPATH_ALLOWED_CIDRS` scoping, and optional API Key or HS256 JWT RBAC (`viewer`, `operator`, `admin`). |
 
 ---
+
+## Service evidence and staging rehearsals
+
+Use **Services & rehearsals** to declare owners and required paths, review missing or conflicting observations, and record an approved baseline, canary and recovery. Read the [pilot guide](docs/PILOT.md) before connecting an environment. It covers private networking, identity verification, evidence expiry and deployment checks.
 
 ## Architecture
 
@@ -50,7 +54,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full architecture diagrams,
 
 ## Quick Start
 
-### Option 1 — Full Production Stack with Docker Compose (PostgreSQL 17 + API + Workers + React + Prometheus)
+### Option 1 — Local development with Docker Compose (PostgreSQL 17 + API + Workers + React + Prometheus)
 
 ```bash
 docker compose -f deploy/docker-compose.yml up --build -d
@@ -79,23 +83,15 @@ go run ./cmd/cli scan bastion-01.corp.local:22 --exposure internal --protocol ss
 go run ./cmd/cli discover 10.20.0.0/24 --ports 443,8443,6443,5432,636,389,22
 ```
 
-Example output:
-```text
-========================================================================
- KEYPATH DISCOVERY REPORT — www.amazon.in:443 (390ms)
-========================================================================
- HTTP Alt-Svc        : h3=":443"; ma=86400 (QUIC port: 443)
- Transports          : TCP TLS=true | QUIC/HTTP/3=true | Divergence=false
- Observed Issuers    : Amazon RSA 2048 M04 (Multi-Issuer=false)
- CT Compliance       : true
+**Synthetic four-path example**
 
-[Dual-Plane Post-Quantum Assessment]
- Overall Posture     : PARTIALLY_MIGRATED_HNDL_PROTECTED
- 1. Confidentiality  : HYBRID_PQC_DEPLOYED      (Score: 93/100 | HNDL Protected: true | Parity: PARITY)
-    TCP KEX=X25519MLKEM768     QUIC KEX=X25519MLKEM768     Cipher=TLS_AES_128_GCM_SHA256
- 2. Authentication   : CLASSICAL_MODERN         (Score: 57/100 | Quantum Auth: false | Trusted: true)
-    Leaf=RSA-2048  CertSig=SHA256-RSA  ServerSig=RSA-PSS (SHA-256/384)  Lifetime=198d (COMPLIANT_200D)
-```
+Ten hybrid samples on one QUIC path and a hybrid TCP observation on another path count as two hybrid paths. A classical client adds a third observation. The untested origin remains in scope.
+
+| Required paths | Observed | Hybrid | Classical | Unknown |
+| --- | --- | --- | --- | --- |
+| 4 | 3 (75%) | 2 of 4 (50%) | 1 | 1 |
+
+These counts describe the assessed paths. They do not estimate traffic share. Check each identity separately, including the certificate signature, handshake signature source and chain verification result.
 
 ### Option 3 — Local Dev Mode (Go API + Vite React)
 
@@ -141,6 +137,9 @@ cd web && npm install && npm run dev
 | `POST` | `/api/v1/targets/bulk` | Bulk import CMDB/Kubernetes internal endpoints (Operator) |
 | `GET` | `/api/v1/analytics/blast-radius` | CA, Owner Team, Environment & Protocol migration blast-radius report |
 | `GET` | `/api/v1/security/policy` | Active RBAC mode, caller role & SSRF/CIDR guardrail summary |
+| `GET` / `POST` | `/api/v1/services` | Read current coverage or register a service |
+| `POST` | `/api/v1/services/{id}/changes` | Propose an owned staging change with an approved recovery target |
+| `POST` | `/api/v1/services/{id}/changes/{change}/{stage}` | Approve, then collect baseline, canary and rollback evidence |
 | `GET` | `/api/v1/events/stream` | Real-time Server-Sent Events backed by PostgreSQL `LISTEN/NOTIFY` |
 | `GET` | `/metrics` | Prometheus metrics (`keypath_scans_total`, `keypath_probe_duration_seconds`, `keypath_drift_events_total`) |
 
@@ -148,7 +147,7 @@ cd web && npm install && npm run dev
 
 ## Kubernetes Deployment
 
-Hardened Kubernetes manifests with non-root distroless containers, `readOnlyRootFilesystem`, liveness/readiness probes, and HorizontalPodAutoscalers for both `keypath-api` and `keypath-worker` are located in [`deploy/k8s/deployment.yaml`](deploy/k8s/deployment.yaml).
+Render the [private pilot profile](docs/PILOT.md) with approved subnets and pinned images before applying it. The template uses documentation-only networks. Kubernetes manifests with non-root distroless containers, `readOnlyRootFilesystem`, liveness/readiness probes, and HorizontalPodAutoscalers for both `keypath-api` and `keypath-worker` are located in [`deploy/k8s/deployment.yaml`](deploy/k8s/deployment.yaml).
 
 ---
 

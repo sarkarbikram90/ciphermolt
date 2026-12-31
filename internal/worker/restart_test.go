@@ -3,15 +3,16 @@ package worker
 import (
 	"context"
 	"errors"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/sarkarbikram90/keypath-discovery/internal/domain"
 	"github.com/sarkarbikram90/keypath-discovery/internal/scanner"
 	"github.com/sarkarbikram90/keypath-discovery/internal/store"
-	"os"
-	"strings"
-	"testing"
-	"time"
 )
 
 func TestMemoryRestart(t *testing.T) { exerciseRestart(t, store.NewMemoryStore()) }
@@ -126,6 +127,10 @@ func exerciseRestart(t *testing.T, db store.Repository) uuid.UUID {
 	}
 	now := time.Now().UTC()
 	run := &domain.ScanRun{ID: uuid.New(), TargetID: target.ID, StartedAt: now, CompletedAt: &now, Status: "completed", Protocol: target.Protocol, Exposure: target.Exposure, AgilityAssessment: domain.CryptoAgilityAssessment{Grade: "B"}}
+	// Preserve the exact recorded TLS scheme independently from the certificate signature.
+	fingerprint := strings.Repeat("a", 64)
+	run.Certificates = []domain.CertificateRecord{{CertSHA256: fingerprint, SPKISHA256: strings.Repeat("b", 64), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(7 * 24 * time.Hour), LifetimeDays: 7, SigAlg: "SHA256-RSA", FirstSeenAt: now, LastSeenAt: now}}
+	run.Probes = []domain.TransportProbe{{ID: uuid.New(), RemoteIP: "192.0.2.1", Port: 443, TargetID: target.ID, ScanRunID: run.ID, Transport: domain.TransportTCPTLS, ProbeProfile: "default", Reachable: true, Trusted: true, LeafCertSHA256: fingerprint, ServerSigScheme: "RSA-PSS SHA-256", ServerSigSource: "observed", ClientVersion: "sdk-1", Region: "test-region", Route: "staging", KeyExchangeGroup: "X25519", ProbedAt: now.Truncate(time.Microsecond)}}
 	event := domain.DriftEvent{ID: uuid.New(), TargetID: target.ID, ScanRunID: run.ID, EventType: domain.DriftRenewalKeyRotated, Severity: domain.SeverityHigh, Title: "renewal", DetectedAt: now}
 	run.DriftEvents = []domain.DriftEvent{event}
 	finish := func(j domain.ScanJob) error { return db.FinishJob(ctx, j, run, nil, nil) }
@@ -134,6 +139,14 @@ func exerciseRestart(t *testing.T, db store.Repository) uuid.UUID {
 	}
 	if err = finish(newer); err != nil {
 		t.Fatal(err)
+	}
+	stored, err := db.GetScanRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := scanner.EvaluatePaths([]domain.Path{{ID: "tcp", TargetID: target.ID, Profile: "default", ClientVersion: "sdk-1", Region: "test-region", Route: "staging", Transport: domain.TransportTCPTLS}}, map[uuid.UUID]*domain.ScanRun{target.ID: stored}, now, domain.EvidenceTTL)
+	if len(c.Paths[0].Signatures) != 1 || c.Paths[0].Signatures[0].Server != "RSA-PSS SHA-256" || c.Paths[0].Signatures[0].Issuer != "SHA256-RSA" || c.Paths[0].Signatures[0].Method != "observed" || !c.Paths[0].ExpiresAt.Equal(run.Probes[0].ProbedAt.Add(domain.EvidenceTTL)) {
+		t.Fatalf("lost observation evidence %+v", c)
 	}
 	if err = db.AcknowledgeDriftEvent(ctx, event.ID); err != nil {
 		t.Fatal(err)

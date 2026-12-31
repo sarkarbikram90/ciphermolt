@@ -59,29 +59,63 @@ export function App() {
     const logout = () => setState('login');
     window.addEventListener('keypath-signout', logout);
     void login('', stop.signal);
-    return () => { stop.abort(); window.removeEventListener('keypath-signout', logout); };
+    return () => {
+      stop.abort();
+      window.removeEventListener('keypath-signout', logout);
+    };
   }, [login]);
-  if (state === 'ok') return <Workspace signOut={() => { setCredential(''); setState('login'); }} />;
-  return <main className="min-h-screen grid place-items-center bg-slate-950 text-slate-100">
-    <form className="w-full max-w-sm space-y-5 rounded-xl border border-slate-800 bg-slate-900 p-7" onSubmit={e => {
-      e.preventDefault();
-      const value = new FormData(e.currentTarget).get('token');
-      e.currentTarget.reset();
-      setState('loading');
-      void login(String(value || ''));
-    }}>
-      <ShieldCheck className="text-cyan-400" />
-      <h1 className="text-xl font-semibold">Keypath Discovery</h1>
-      {state === 'loading' ? <p>Connecting…</p> : <>
-        <label className="block text-sm">API key or JWT
-          <input name="token" type="password" autoComplete="off" className="mt-2 block w-full rounded bg-slate-950 p-3" autoFocus />
-        </label>
-        <p className="text-xs text-slate-400">Credentials stay in memory until you sign out or reload. For local development without authentication, leave this blank.</p>
-        {error && <p role="alert" className="text-rose-300 text-sm">{error}</p>}
-        <button className="w-full rounded bg-cyan-300 p-2 font-semibold text-slate-950">Connect</button>
-      </>}
-    </form>
-  </main>;
+  if (state === 'ok')
+    return (
+      <Workspace
+        signOut={() => {
+          setCredential('');
+          setState('login');
+        }}
+      />
+    );
+  return (
+    <main className="min-h-screen grid place-items-center bg-slate-950 text-slate-100">
+      <form
+        className="w-full max-w-sm space-y-5 rounded-xl border border-slate-800 bg-slate-900 p-7"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const value = new FormData(e.currentTarget).get('token');
+          e.currentTarget.reset();
+          setState('loading');
+          void login(String(value || ''));
+        }}
+      >
+        <ShieldCheck className="text-cyan-400" />
+        <h1 className="text-xl font-semibold">Keypath Discovery</h1>
+        {state === 'loading' ? (
+          <p>Connecting…</p>
+        ) : (
+          <>
+            <label className="block text-sm">
+              API key or JWT
+              <input
+                name="token"
+                type="password"
+                autoComplete="off"
+                className="mt-2 block w-full rounded bg-slate-950 p-3"
+                autoFocus
+              />
+            </label>
+            <p className="text-xs text-slate-400">
+              Credentials stay in memory until you sign out or reload. For local development without
+              authentication, leave this blank.
+            </p>
+            {error && (
+              <p role="alert" className="text-rose-300 text-sm">
+                {error}
+              </p>
+            )}
+            <button className="w-full rounded bg-cyan-300 p-2 font-semibold text-slate-950">Connect</button>
+          </>
+        )}
+      </form>
+    </main>
+  );
 }
 
 function Workspace({ signOut }: { signOut: () => void }) {
@@ -182,8 +216,18 @@ function Workspace({ signOut }: { signOut: () => void }) {
     { id: 'targets', label: 'Endpoints', icon: <Globe className="h-4 w-4" />, badge: targets.length },
     { id: 'discovery', label: 'Discovery & Blast Radius', icon: <Radar className="h-4 w-4" /> },
     { id: 'enterprise_pki', label: 'Enterprise PKI & Guardrails', icon: <Building2 className="h-4 w-4" /> },
-    { id: 'certificates', label: 'Certificates', icon: <KeyRound className="h-4 w-4" />, badge: overview?.total_certificates },
-    { id: 'drift', label: 'Drift & Rotation', icon: <GitCompare className="h-4 w-4" />, badge: overview?.unacknowledged_drift_events },
+    {
+      id: 'certificates',
+      label: 'Certificates',
+      icon: <KeyRound className="h-4 w-4" />,
+      badge: overview?.total_certificates,
+    },
+    {
+      id: 'drift',
+      label: 'Drift & Rotation',
+      icon: <GitCompare className="h-4 w-4" />,
+      badge: overview?.unacknowledged_drift_events,
+    },
     { id: 'ct', label: 'CT Monitor', icon: <Activity className="h-4 w-4" /> },
     { id: 'cbom', label: 'CBOM (CycloneDX)', icon: <FileJson className="h-4 w-4" /> },
   ];
@@ -233,7 +277,9 @@ function Workspace({ signOut }: { signOut: () => void }) {
 
         <div className="border-t border-slate-800/80 p-4 text-[11px] text-slate-500 space-y-1.5">
           <div className="flex items-center gap-2">
-            <span className={`h-2 w-2 rounded-full ${sseLive ? 'bg-emerald-400 animate-pulse' : 'bg-slate-600'}`} />
+            <span
+              className={`h-2 w-2 rounded-full ${sseLive ? 'bg-emerald-400 animate-pulse' : 'bg-slate-600'}`}
+            />
             <span className={sseLive ? 'text-emerald-300' : 'text-slate-500'}>
               {sseLive ? 'Live PG Event Stream' : 'Reconnecting SSE…'}
             </span>
@@ -250,7 +296,9 @@ function Workspace({ signOut }: { signOut: () => void }) {
         {/* Top Instant Multi-Protocol Scan Bar */}
         <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-slate-950/90 px-4 py-3 backdrop-blur-md sm:px-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <button onClick={signOut} className="text-xs text-slate-300 hover:text-white">Sign out</button>
+            <button onClick={signOut} className="text-xs text-slate-300 hover:text-white">
+              Sign out
+            </button>
             <form
               onSubmit={(e) => {
                 e.preventDefault();

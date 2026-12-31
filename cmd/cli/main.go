@@ -167,6 +167,7 @@ func runScanCmd(args []string) {
 	defer cancel()
 
 	engine := scanner.NewEngine(scanner.EngineOptions{
+		ProbeRegion: os.Getenv("KEYPATH_PROBE_REGION"), ProbeRoute: os.Getenv("KEYPATH_PROBE_ROUTE"),
 		ProbeTimeout:    *timeout,
 		MaxIPsPerTarget: 4,
 		NetworkPolicy:   security.DefaultEnterprisePolicy(),

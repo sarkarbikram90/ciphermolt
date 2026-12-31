@@ -21,6 +21,8 @@ data:
   KEYPATH_MTLS_ALLOWED_DIR: "/etc/keypath/mtls"
   KEYPATH_BLOCK_CLOUD_METADATA: "true"
   KEYPATH_ALLOW_PRIVATE_IPS: "true"
+  # Documentation subnet. Render with render_pilot.py for a customer environment.
+  KEYPATH_ALLOWED_CIDRS: "192.0.2.0/24"
   KEYPATH_TRUSTED_PROXIES: "10.0.0.0/8,172.16.0.0/12"
 ---
 apiVersion: apps/v1
@@ -310,16 +312,35 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
-    - ports:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
         - protocol: TCP
           port: 9092
   egress:
     - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
         - ipBlock:
-            cidr: 0.0.0.0/0
-            except:
-              - 169.254.169.254/32
-              - 169.254.170.2/32
+            cidr: 198.51.100.10/32
+      ports:
+        - {protocol: TCP, port: 5432}
+    - to:
+        - ipBlock:
+            cidr: 192.0.2.0/24
+      ports:
+        - {protocol: TCP, port: 443}
+        - {protocol: UDP, port: 443}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -334,13 +355,32 @@ spec:
     - Ingress
     - Egress
   ingress:
-    - ports:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
         - protocol: TCP
           port: 9090
   egress:
     - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
         - ipBlock:
-            cidr: 0.0.0.0/0
-            except:
-              - 169.254.169.254/32
-              - 169.254.170.2/32
+            cidr: 198.51.100.10/32
+      ports:
+        - {protocol: TCP, port: 5432}
+    - to:
+        - ipBlock:
+            cidr: 192.0.2.0/24
+      ports:
+        - {protocol: TCP, port: 443}
+        - {protocol: UDP, port: 443}

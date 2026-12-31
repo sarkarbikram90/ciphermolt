@@ -2,12 +2,13 @@ package scanner
 
 import (
 	"fmt"
-	"github.com/google/uuid"
-	"github.com/sarkarbikram90/keypath-discovery/internal/domain"
 	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
+	"github.com/sarkarbikram90/keypath-discovery/internal/domain"
 )
 
 func clientProfile(s string) string {
@@ -28,7 +29,7 @@ func scanCoverage(probes []domain.TransportProbe, certs map[string]domain.Certif
 			continue
 		}
 		seen[key] = true
-		paths = append(paths, domain.Path{ID: key, Transport: p.Transport, Profile: clientProfile(p.ProbeProfile), RemoteIP: p.RemoteIP})
+		paths = append(paths, domain.Path{ID: key, Transport: p.Transport, Profile: clientProfile(p.ProbeProfile), RemoteIP: p.RemoteIP, Port: p.Port, Region: p.Region, Route: p.Route, ClientVersion: p.ClientVersion, RequireMTLS: p.RequireMTLS})
 	}
 	sort.Slice(paths, func(i, j int) bool { return paths[i].ID < paths[j].ID })
 	run := &domain.ScanRun{Probes: probes, Exposure: exposure}
@@ -43,6 +44,16 @@ func EvaluatePaths(paths []domain.Path, runs map[uuid.UUID]*domain.ScanRun, now 
 	for _, path := range paths {
 		ev := domain.PathEvidence{Path: path, Result: "unknown", Trust: "unknown", CT: "unverified", Lifetime: "unknown"}
 		r := runs[path.TargetID]
+		if r != nil {
+			ev.RunStartedAt = r.StartedAt
+			if r.Exposure == domain.ExposureInternal || path.Transport == domain.TransportSSH {
+				ev.Policy = domain.PrivateTrustPolicy
+				ev.CT = "out_of_scope"
+				ev.Lifetime = "out_of_scope"
+			} else {
+				ev.Policy = domain.PublicValidityPolicy
+			}
+		}
 		if r != nil && r.Status == "failed" {
 			ev.RunID = r.ID
 			ev.Reasons = append(ev.Reasons, r.ErrorMessage)
@@ -79,6 +90,9 @@ func evaluatePath(e *domain.PathEvidence, r *domain.ScanRun, now time.Time, ttl 
 	types := map[string]bool{}
 	leaves := map[string]bool{}
 	for _, p := range r.Probes {
+		if (e.ClientVersion != "" && e.ClientVersion != p.ClientVersion) || (e.Region != "" && e.Region != p.Region) || (e.Route != "" && e.Route != p.Route) || (e.Port != 0 && p.Port != e.Port) {
+			continue
+		}
 		if p.Transport != e.Transport || clientProfile(p.ProbeProfile) != clientProfile(e.Profile) || e.RemoteIP != "" && p.RemoteIP != e.RemoteIP {
 			continue
 		}
@@ -112,14 +126,14 @@ func evaluatePath(e *domain.PathEvidence, r *domain.ScanRun, now time.Time, ttl 
 			untrusted = true
 			e.Reasons = append(e.Reasons, p.RemoteIP+" "+nonEmpty(p.VerifyError, "Chain verification or strength check failed"))
 		}
-		if e.RequireMTLS && !p.MTLSAuthenticated {
+		if (e.RequireMTLS || p.RequireMTLS) && !p.MTLSAuthenticated {
 			unknown = true
 			e.Reasons = append(e.Reasons, "Client identity unconfirmed")
 		}
 		if !slices.Contains(e.Groups, p.KeyExchangeGroup) {
 			e.Groups = append(e.Groups, p.KeyExchangeGroup)
 		}
-		if p.KeyExchangeGroup == "" || strings.HasPrefix(strings.ToLower(p.KeyExchangeGroup), "unknown") {
+		if p.KeyExchangeGroup == "" || strings.HasPrefix(p.KeyExchangeGroup, "CurveID(") || strings.HasPrefix(strings.ToLower(p.KeyExchangeGroup), "unknown") {
 			unknown = true
 			e.Reasons = append(e.Reasons, "Key exchange unknown")
 		} else if p.KeyExchangeIsPQC && p.KeyExchangeIsHybrid {
@@ -135,12 +149,17 @@ func evaluatePath(e *domain.PathEvidence, r *domain.ScanRun, now time.Time, ttl 
 				continue
 			}
 			found = true
+			e.Signatures = append(e.Signatures, domain.SignatureEvidence{ProbeID: p.ID, At: p.ProbedAt, Source: nonEmpty(p.ServerSigSource, "unknown"), Method: domain.SignatureMethod(p.ServerSigSource), Server: p.ServerSigScheme, Issuer: c.SigAlg, Leaf: c.CertSHA256})
+			if !c.NotAfter.IsZero() && (!now.Before(c.NotAfter) || now.Before(c.NotBefore)) {
+				untrusted = true
+				e.Reasons = append(e.Reasons, "Leaf is outside its validity period")
+			}
 			if !private {
 				if ok, _, _ := EvaluateCTCompliance(p.SCTs, c.LifetimeDays); !ok {
 					ctOK = false
 				}
 				status := PublicValidity(c.NotBefore, c.NotAfter, c.IsCA)
-				if e.Lifetime == "unknown" || strings.HasPrefix(status, "EXCEEDS") {
+				if e.Lifetime == "unknown" || !strings.HasPrefix(status, "COMPLIANT_") {
 					e.Lifetime = status
 				}
 			}

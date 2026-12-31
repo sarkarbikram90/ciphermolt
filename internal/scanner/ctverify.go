@@ -7,13 +7,14 @@ import (
 	_ "embed"
 	"encoding/base64"
 	"encoding/pem"
+	"time"
+
 	ct "github.com/google/certificate-transparency-go"
 	"github.com/google/certificate-transparency-go/ctutil"
 	logs "github.com/google/certificate-transparency-go/loglist3"
 	cttls "github.com/google/certificate-transparency-go/tls"
 	ctx509 "github.com/google/certificate-transparency-go/x509"
 	"github.com/sarkarbikram90/keypath-discovery/internal/domain"
-	"time"
 )
 
 // Pinned Chrome v3 snapshot and signing key. No live network lookup.
@@ -106,6 +107,9 @@ func (list ctSnapshot) verify(chain []*x509.Certificate, rs []domain.SCTRecord, 
 	}
 	for i := range rs {
 		r := &rs[i]
+		r.Verified = false
+		r.LogState = ""
+		r.RecognizedLog = false
 		r.LogListVersion = list.version
 		log, ok := list.logs[r.LogIDBase64]
 		if !ok {

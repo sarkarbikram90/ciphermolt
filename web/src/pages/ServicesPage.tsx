@@ -16,6 +16,7 @@ type Change = {
   id: string;
   ticket: string;
   kind: string;
+  expected_group?: string;
   owner: string;
   status: string;
   config: string;
@@ -131,6 +132,7 @@ export function ServicesPage({ targets }: { targets: Target[] }) {
         kind,
         config,
         rollback,
+        expected_group: kind === 'hybrid_kex' ? fd.get('expected_group') : undefined,
         min_samples: num('samples'),
         recovery_seconds: num('limit'),
         window_start: new Date(String(fd.get('start'))).toISOString(),
@@ -269,6 +271,7 @@ export function ServicesPage({ targets }: { targets: Target[] }) {
                   <option value="certificate_renewal">Certificate renewal</option>
                 </select>
               </label>
+              <Field name="expected_group" label="Approved hybrid group" initial="X25519MLKEM768" optional />
               <Field name="config" label="Canary configuration reference" />
               <Field name="rollback" label="Recovery configuration reference" />
               <Field name="samples" label="Minimum samples per path" number initial={1000} />
@@ -289,7 +292,7 @@ export function ServicesPage({ targets }: { targets: Target[] }) {
             return (
               <article className="space-y-3 border-t border-slate-700 pt-4 text-sm" key={ch.id}>
                 <h3 className="font-semibold">
-                  {ch.ticket} · {ch.kind} · {ch.status.replaceAll('_', ' ')}
+                  {ch.ticket} · {ch.kind} {ch.expected_group} · {ch.status.replaceAll('_', ' ')}
                 </h3>
                 <p>
                   {ch.owner} · Canary {ch.config} · Restore {ch.rollback} · {ch.min_samples} samples per path
