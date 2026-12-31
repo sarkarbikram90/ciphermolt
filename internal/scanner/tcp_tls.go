@@ -65,7 +65,8 @@ func ProbeTCPTLSWithContext(
 		NetDialer: &net.Dialer{Timeout: timeout},
 		Config: &tls.Config{
 			ServerName:           sni,
-			InsecureSkipVerify:   true, // Always capture peer certs; verify explicitly in AnalyzeChainWithRoots.
+			RootCAs:              pctx.CustomRoots,
+			InsecureSkipVerify:   pctx.ClientCert == nil, // Inspect untrusted peers only when no client identity is offered.
 			MinVersion:           tls.VersionTLS10,
 			NextProtos:           []string{"h2", "http/1.1"},
 			CurvePreferences:     curves,
@@ -98,6 +99,31 @@ func ProbeTCPTLSWithContext(
 	tlsConn := conn.(*tls.Conn)
 	cs := tlsConn.ConnectionState()
 	populateProbeFromTLSStateWithContext(&probe, cs, sni, pctx, now)
+	if info := probe.MTLSDetails; info != nil && info.Presented && probe.Trusted && (cs.NegotiatedProtocol == "http/1.1" || cs.NegotiatedProtocol == "h2") {
+		// Use exactly the verified connection, without redirects or a second dial.
+		var once sync.Once
+		tr := &http.Transport{ForceAttemptHTTP2: true, DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+			var conn net.Conn
+			once.Do(func() { conn = tlsConn })
+			if conn == nil {
+				return nil, fmt.Errorf("identity check cannot redial")
+			}
+			return conn, nil
+		}}
+		defer tr.CloseIdleConnections()
+		req, reqErr := http.NewRequestWithContext(dialCtx, http.MethodHead, "https://"+net.JoinHostPort(sni, strconv.Itoa(port))+"/", nil)
+		if reqErr == nil {
+			resp, reqErr := tr.RoundTrip(req)
+			if reqErr == nil {
+				resp.Body.Close()
+				info.HTTPStatus = resp.StatusCode
+				info.Authenticated = resp.StatusCode/100 == 2
+				probe.MTLSAuthenticated = info.Authenticated
+			} else {
+				probe.ErrorMessage = "Client identity check failed: " + reqErr.Error()
+			}
+		}
+	}
 	return probe
 }
 
@@ -143,7 +169,8 @@ func ProbeTCPGroupMatrix(
 			addr := net.JoinHostPort(ip, strconv.Itoa(port))
 			tlsCfg := &tls.Config{
 				ServerName:         sni,
-				InsecureSkipVerify: true,
+				RootCAs:            pctx.CustomRoots,
+				InsecureSkipVerify: pctx.ClientCert == nil, // Inspect untrusted peers only when no client identity is offered.
 				MinVersion:         tls.VersionTLS13,
 				MaxVersion:         tls.VersionTLS13,
 				NextProtos:         []string{"h2", "http/1.1"},
@@ -193,7 +220,8 @@ func DiscoverAltSvc(ctx context.Context, ip string, port int, sni string, pctx P
 	addr := net.JoinHostPort(ip, strconv.Itoa(port))
 	tlsCfg := &tls.Config{
 		ServerName:         sni,
-		InsecureSkipVerify: true,
+		RootCAs:            pctx.CustomRoots,
+		InsecureSkipVerify: pctx.ClientCert == nil, // Inspect untrusted peers only when no client identity is offered.
 		CurvePreferences:   DefaultBrowserCurvePreferences,
 	}
 	if pctx.ClientCert != nil {
@@ -260,6 +288,9 @@ func populateProbeFromTLSStateWithContext(probe *domain.TransportProbe, cs tls.C
 	probe.Certificates = certRecords
 
 	if len(certRecords) > 0 {
+		if pctx.Exposure == domain.ExposureInternal {
+			certRecords[0].CABLifetimeStatus = "out_of_scope"
+		}
 		leaf := certRecords[0]
 		probe.LeafCertSHA256 = leaf.CertSHA256
 		chainOrder := make([]string, 0, len(certRecords))
@@ -286,6 +317,9 @@ func populateProbeFromTLSStateWithContext(probe *domain.TransportProbe, cs tls.C
 		allSCTs = append(allSCTs, ParseEmbeddedSCTs(cs.PeerCertificates[0], leaf.CertSHA256)...)
 		allSCTs = append(allSCTs, ParseTLSExtensionSCTs(cs.SignedCertificateTimestamps, leaf.CertSHA256)...)
 		allSCTs = append(allSCTs, ParseOCSPStapledSCTs(cs.OCSPResponse, leaf.CertSHA256)...)
+		if pctx.Exposure != domain.ExposureInternal {
+			chromeLogs.verify(cs.PeerCertificates, allSCTs, now)
+		}
 		for i := range allSCTs {
 			allSCTs[i].ID = uuid.New()
 			allSCTs[i].ScanRunID = probe.ScanRunID

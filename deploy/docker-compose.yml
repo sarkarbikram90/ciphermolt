@@ -33,7 +33,9 @@ services:
     environment:
       KEYPATH_ENV: ${KEYPATH_ENV:-development}
       KEYPATH_AUTH_MODE: ${KEYPATH_AUTH_MODE:-none}
-      KEYPATH_ALLOW_INSECURE_NO_AUTH: ${KEYPATH_ALLOW_INSECURE_NO_AUTH:-true}
+      KEYPATH_ALLOW_INSECURE_NO_AUTH: "false"
+      KEYPATH_API_KEYS: ${KEYPATH_API_KEYS:-}
+      KEYPATH_JWT_SECRET: ${KEYPATH_JWT_SECRET:-}
       KEYPATH_HTTP_ADDR: ":8080"
       KEYPATH_API_METRICS_ADDR: ":9092"
       KEYPATH_STORAGE_MODE: postgres
@@ -42,6 +44,9 @@ services:
       KEYPATH_TRUSTED_PROXIES: "127.0.0.1/32,172.16.0.0/12,10.0.0.0/8"
       KEYPATH_MTLS_ALLOWED_DIR: "/etc/keypath/mtls"
       KEYPATH_PROBE_TIMEOUT: "10s"
+      KEYPATH_ALLOWED_CIDRS: ${KEYPATH_ALLOWED_CIDRS:-}
+    volumes:
+      - "${KEYPATH_MTLS_HOST_DIR:-./mtls}:/etc/keypath/mtls:ro"
     ports:
       - "127.0.0.1:8080:8080"
 
@@ -60,6 +65,9 @@ services:
       KEYPATH_SCHEDULER_INTERVAL: "30s"
       KEYPATH_MTLS_ALLOWED_DIR: "/etc/keypath/mtls"
       KEYPATH_PROBE_TIMEOUT: "10s"
+      KEYPATH_ALLOWED_CIDRS: ${KEYPATH_ALLOWED_CIDRS:-}
+    volumes:
+      - "${KEYPATH_MTLS_HOST_DIR:-./mtls}:/etc/keypath/mtls:ro"
     deploy:
       replicas: 2
 

@@ -18,6 +18,7 @@ import (
 // and zero-dependency local previews. Production deployments use PostgresStore.
 type MemoryStore struct {
 	mu           sync.RWMutex
+	services     map[uuid.UUID][][]byte
 	caBundles    map[uuid.UUID]domain.CABundle
 	mtlsProfiles map[uuid.UUID]domain.MTLSProfile
 	targets      map[uuid.UUID]domain.Target
@@ -32,6 +33,7 @@ type MemoryStore struct {
 // NewMemoryStore initializes an empty MemoryStore.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
+		services:     make(map[uuid.UUID][][]byte),
 		caBundles:    make(map[uuid.UUID]domain.CABundle),
 		mtlsProfiles: make(map[uuid.UUID]domain.MTLSProfile),
 		targets:      make(map[uuid.UUID]domain.Target),
@@ -256,6 +258,9 @@ func (m *MemoryStore) UpdateTarget(_ context.Context, t domain.Target) (domain.T
 	if !ok {
 		return domain.Target{}, ErrNotFound
 	}
+	if !existing.UpdatedAt.Equal(t.UpdatedAt) {
+		return domain.Target{}, ErrConflict
+	}
 	normalizeTargetDefaults(&t)
 	existing.Exposure = t.Exposure
 	existing.Protocol = t.Protocol
@@ -351,6 +356,9 @@ func (m *MemoryStore) SaveScanRun(_ context.Context, run *domain.ScanRun) error 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	return m.saveScanLocked(run)
+}
+func (m *MemoryStore) saveScanLocked(run *domain.ScanRun) error {
 	for _, c := range run.Certificates {
 		if existing, ok := m.certs[c.CertSHA256]; ok {
 			c.FirstSeenAt = existing.FirstSeenAt
@@ -378,7 +386,6 @@ func (m *MemoryStore) SaveScanRun(_ context.Context, run *domain.ScanRun) error 
 		now := time.Now().UTC()
 		t.LastScanAt = &now
 		t.NextScanAt = now.Add(time.Duration(t.ScanIntervalSeconds) * time.Second)
-		t.UpdatedAt = now
 		m.targets[run.TargetID] = t
 	}
 
@@ -583,6 +590,9 @@ func (m *MemoryStore) AcknowledgeDriftEvent(_ context.Context, id uuid.UUID) err
 func (m *MemoryStore) UpsertCTLogEntries(_ context.Context, targetID uuid.UUID, entries []domain.CTLogEntry) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.saveCTLocked(targetID, entries, nil)
+}
+func (m *MemoryStore) saveCTLocked(targetID uuid.UUID, entries []domain.CTLogEntry, alerts map[int64]domain.DriftEvent) (int, error) {
 	if _, ok := m.ctEntries[targetID]; !ok {
 		m.ctEntries[targetID] = make(map[int64]domain.CTLogEntry)
 	}
@@ -590,6 +600,10 @@ func (m *MemoryStore) UpsertCTLogEntries(_ context.Context, targetID uuid.UUID, 
 	for _, e := range entries {
 		if _, exists := m.ctEntries[targetID][e.CTEntryID]; !exists {
 			m.ctEntries[targetID][e.CTEntryID] = e
+			if ev, ok := alerts[e.CTEntryID]; ok {
+				m.drift[ev.ID] = ev
+				m.broadcast(map[string]any{"type": "drift_detected", "event_id": ev.ID})
+			}
 			added++
 		}
 	}
@@ -709,45 +723,62 @@ func (m *MemoryStore) ClaimNextJob(_ context.Context, workerID string, leaseDura
 	return candidate, nil
 }
 
-func (m *MemoryStore) ExtendJobLease(_ context.Context, jobID uuid.UUID, workerID string, leaseDuration time.Duration) error {
+func (m *MemoryStore) checkClaim(j domain.ScanJob) bool {
+	old := m.jobs[j.ID]
+	return old.Status == domain.JobStatusRunning && old.LockedBy == j.LockedBy && old.Attempts == j.Attempts && old.TargetID == j.TargetID && old.JobType == j.JobType && old.LockedUntil != nil && old.LockedUntil.After(time.Now())
+}
+func (m *MemoryStore) ExtendJobLease(_ context.Context, j domain.ScanJob, lease time.Duration) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if j, ok := m.jobs[jobID]; ok && j.LockedBy == workerID && j.Status == domain.JobStatusRunning {
-		lease := time.Now().UTC().Add(leaseDuration)
-		j.LockedUntil = &lease
-		m.jobs[jobID] = j
+	if !m.checkClaim(j) {
+		return ErrLease
 	}
+	until := time.Now().UTC().Add(lease)
+	j.LockedUntil = &until
+	m.jobs[j.ID] = j
 	return nil
 }
-
-func (m *MemoryStore) CompleteJob(_ context.Context, jobID uuid.UUID) error {
+func (m *MemoryStore) FinishJob(_ context.Context, j domain.ScanJob, run *domain.ScanRun, entries []domain.CTLogEntry, alerts map[int64]domain.DriftEvent) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if j, ok := m.jobs[jobID]; ok {
-		j.Status = domain.JobStatusCompleted
-		j.LockedUntil = nil
-		j.UpdatedAt = time.Now().UTC()
-		m.jobs[jobID] = j
+	if !m.checkClaim(j) {
+		return ErrLease
 	}
-	return nil
-}
-
-func (m *MemoryStore) FailJob(_ context.Context, jobID uuid.UUID, errMsg string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if j, ok := m.jobs[jobID]; ok {
-		j.LastError = errMsg
-		j.LockedBy = ""
-		j.LockedUntil = nil
-		if j.Attempts >= j.MaxAttempts {
-			j.Status = domain.JobStatusFailed
-		} else {
-			j.Status = domain.JobStatusPending
-			j.RunAfter = time.Now().UTC().Add(time.Duration(j.Attempts*30) * time.Second)
+	if run != nil {
+		if j.TargetID != run.TargetID || j.JobType != domain.JobTypeEndpointScan {
+			return ErrConflict
 		}
-		j.UpdatedAt = time.Now().UTC()
-		m.jobs[jobID] = j
+		if err := m.saveScanLocked(run); err != nil {
+			return err
+		}
+	} else if j.JobType == domain.JobTypeCTSync && entries != nil {
+		if _, err := m.saveCTLocked(j.TargetID, entries, alerts); err != nil {
+			return err
+		}
 	}
+	j.Status = domain.JobStatusCompleted
+	j.LockedUntil = nil
+	j.UpdatedAt = time.Now().UTC()
+	m.jobs[j.ID] = j
+	return nil
+}
+func (m *MemoryStore) FailJob(_ context.Context, j domain.ScanJob, reason string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.checkClaim(j) {
+		return ErrLease
+	}
+	j.LastError = reason
+	j.LockedBy = ""
+	j.LockedUntil = nil
+	j.UpdatedAt = time.Now().UTC()
+	if j.Attempts >= j.MaxAttempts {
+		j.Status = domain.JobStatusFailed
+	} else {
+		j.Status = domain.JobStatusPending
+		j.RunAfter = j.UpdatedAt.Add(time.Duration(j.Attempts*30) * time.Second)
+	}
+	m.jobs[j.ID] = j
 	return nil
 }
 

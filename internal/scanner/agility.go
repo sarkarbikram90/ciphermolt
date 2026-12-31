@@ -15,7 +15,7 @@ func AssessCryptoAgility(
 	run *domain.ScanRun,
 	certsBySHA map[string]domain.CertificateRecord,
 ) domain.CryptoAgilityAssessment {
-	out := domain.CryptoAgilityAssessment{
+	out := domain.CryptoAgilityAssessment{Basis: "estimated", Automation: "unverified",
 		Dimensions:      make([]domain.AgilityDimension, 0, 5),
 		Blockers:        []string{},
 		Recommendations: []string{},
@@ -37,7 +37,7 @@ func AssessCryptoAgility(
 
 	primary := reachable[0]
 	for _, p := range reachable {
-		if p.Trusted {
+		if !p.Trusted {
 			primary = p
 			break
 		}
@@ -47,7 +47,7 @@ func AssessCryptoAgility(
 	// -------------------------------------------------------------------------
 	// Dimension 1: Lifecycle & Short-Lived Automation (25 pts)
 	// -------------------------------------------------------------------------
-	d1 := domain.AgilityDimension{Name: "Lifecycle & Automation", Max: 25}
+	d1 := domain.AgilityDimension{Name: "Certificate lifetime (estimate)", Max: 25}
 	if target.Protocol == domain.ProtocolSSH {
 		// SSH uses host keys rather than X.509 expiry; score based on modern Ed25519 + zero weak host keys.
 		d1.Score = 20
@@ -59,36 +59,16 @@ func AssessCryptoAgility(
 			d1.Summary = fmt.Sprintf("SSH server advertises %d legacy/weak algorithms", len(primary.SSHDetails.WeakAlgsOffered))
 		}
 	} else if hasLeaf {
-		switch {
-		case leaf.LifetimeDays <= 7:
-			d1.Score = 25
-			d1.Status = "strong"
-			d1.Summary = fmt.Sprintf("Ephemeral %d-day cert indicates elite automated PKI/mesh rotation (Vault/SPIFFE/cert-manager)", leaf.LifetimeDays)
-		case leaf.LifetimeDays <= 47:
-			d1.Score = 23
-			d1.Status = "strong"
-			d1.Summary = fmt.Sprintf("Short-lived %d-day cert already meets 2029 (47-day) automation target", leaf.LifetimeDays)
-		case leaf.LifetimeDays <= 100:
-			d1.Score = 20
-			d1.Status = "strong"
-			d1.Summary = fmt.Sprintf("Automated %d-day cert ready for March 2027 (100-day) limit", leaf.LifetimeDays)
-		case leaf.LifetimeDays <= 200:
+		d1.Score = 10
+		if leaf.LifetimeDays > 0 && leaf.LifetimeDays <= 100 {
 			d1.Score = 15
-			d1.Status = "moderate"
-			d1.Summary = fmt.Sprintf("%d-day cert meets 2026 limit; shorten automation before March 2027", leaf.LifetimeDays)
-			out.Recommendations = append(out.Recommendations, "Shorten automated certificate renewal cadence to <= 90 days (ideally <= 30 days for internal PKI).")
-		case leaf.LifetimeDays <= 398:
-			d1.Score = 8
-			d1.Status = "weak"
-			d1.Summary = fmt.Sprintf("Legacy %d-day certificate lifetime slows algorithm/CA migration", leaf.LifetimeDays)
-			out.Blockers = append(out.Blockers, fmt.Sprintf("Certificate lifetime (%d days) exceeds 200 days", leaf.LifetimeDays))
-		default:
-			d1.Score = 2
-			d1.Status = "weak"
-			d1.Summary = fmt.Sprintf("Multi-year (%d-day) static internal certificate — high manual outage risk on CA rotation", leaf.LifetimeDays)
-			out.Blockers = append(out.Blockers, fmt.Sprintf("Long-lived static certificate (%d days) indicates manual lifecycle management", leaf.LifetimeDays))
-			out.Recommendations = append(out.Recommendations, "Replace multi-year static internal certificates with automated short-lived issuance (Vault PKI, cert-manager, or ACME).")
 		}
+		if target.Exposure == domain.ExposurePublic && strings.HasPrefix(leaf.CABLifetimeStatus, "EXCEEDS") {
+			d1.Score = 3
+		}
+		d1.Status = "unverified"
+		d1.Summary = fmt.Sprintf("%d-day certificate. Renewal automation unverified without a dated exercise.", leaf.LifetimeDays)
+		out.Recommendations = append(out.Recommendations, "Record a renewal, deployment check and recovery exercise.")
 	} else {
 		d1.Score = 0
 		d1.Status = "weak"
@@ -197,7 +177,7 @@ func AssessCryptoAgility(
 		d4.Summary = "SSH KEXINIT host key algorithms verified cleanly"
 	} else {
 		score4 := 0
-		if primary.Trusted {
+		if run.PQCAssessment.Authentication.ChainTrusted {
 			score4 += 10
 		} else {
 			out.Blockers = append(out.Blockers, fmt.Sprintf("Untrusted certificate chain (%s) — attach an Enterprise CA bundle for private PKI", primary.VerifyError))
@@ -205,7 +185,13 @@ func AssessCryptoAgility(
 				out.Recommendations = append(out.Recommendations, "Upload your internal Root/Intermediate CA bundle under Enterprise PKI and bind it to this target.")
 			}
 		}
-		if !primary.ChainAnalysis.IncompleteChain && !primary.ChainAnalysis.RootSentOnWire {
+		clean := true
+		for _, p := range reachable {
+			if p.ChainAnalysis.IncompleteChain || p.ChainAnalysis.RootSentOnWire {
+				clean = false
+			}
+		}
+		if clean {
 			score4 += 3
 		}
 		if !run.MultiIssuerDetected {
@@ -213,7 +199,7 @@ func AssessCryptoAgility(
 		}
 		d4.Score = score4
 		d4.Status = dimStatus(score4, 15)
-		d4.Summary = fmt.Sprintf("Trusted=%t (%s), Depth=%d", primary.Trusted, nonEmpty(primary.TrustSource, "untrusted"), primary.ChainAnalysis.PresentedDepth)
+		d4.Summary = fmt.Sprintf("Verified across %d reachable observations: %t. Unknown paths: %d.", len(reachable), run.PQCAssessment.Authentication.ChainTrusted, run.PQCAssessment.Coverage.Unknown)
 	}
 	out.Dimensions = append(out.Dimensions, d4)
 
@@ -245,7 +231,7 @@ func AssessCryptoAgility(
 	total := d1.Score + d2.Score + d3.Score + d4.Score + d5.Score
 	out.Score = clampScore(total)
 	out.Grade = agilityGrade(out.Score)
-	out.Summary = fmt.Sprintf("Crypto-Agility Grade %s (%d/100) across lifecycle automation, key rotation, protocol agility, trust hygiene, and ownership governance.", out.Grade, out.Score)
+	out.Summary = fmt.Sprintf("Estimated readiness %s (%d/100). Renewal automation and migration capability require separate change evidence.", out.Grade, out.Score)
 	return out
 }
 

@@ -12,6 +12,7 @@ import {
   ShieldAlert,
   XCircle,
 } from 'lucide-react';
+import { PathTable } from "../components/PathTable";
 import type { ScanRun } from '../types';
 import { api } from '../api/client';
 import {
@@ -33,8 +34,8 @@ interface Props {
 
 export const ScanDetailPage: React.FC<Props> = ({ run, onBack }) => {
   const { confidentiality: conf, authentication: auth } = run.pqc_assessment;
-  const primaryProbe = run.probes.find((p) => p.reachable && p.trusted) || run.probes.find((p) => p.reachable);
-  const allSCTs = primaryProbe?.scts || [];
+  const primaryProbe = run.probes.find((p) => p.reachable && !p.trusted) || run.probes.find((p) => p.reachable);
+  const allSCTs = run.probes.flatMap(p => p.scts || []);
 
   return (
     <div className="space-y-6">
@@ -57,7 +58,7 @@ export const ScanDetailPage: React.FC<Props> = ({ run, onBack }) => {
             <PostureBadge posture={run.pqc_assessment.overall_posture} />
             {run.agility_assessment?.grade && (
               <span className="rounded-full border border-violet-500/40 bg-violet-500/15 px-2.5 py-0.5 font-mono text-xs font-bold text-violet-200">
-                Agility {run.agility_assessment.grade} ({run.agility_assessment.score}/100)
+                Estimated readiness {run.agility_assessment.grade} ({run.agility_assessment.score}/100)
               </span>
             )}
           </div>
@@ -71,12 +72,12 @@ export const ScanDetailPage: React.FC<Props> = ({ run, onBack }) => {
           </div>
         </div>
         <div className="flex items-center gap-2">
-          <a
-            href={api.targetCBOMDownloadURL(run.target_id)}
+          <button
+            onClick={() => void api.downloadCBOM(run.target_id)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-violet-500/40 bg-violet-500/15 px-3.5 py-2 text-xs font-semibold text-violet-200 hover:bg-violet-500/25"
           >
             <Download className="h-3.5 w-3.5" /> Export CycloneDX 1.6 CBOM
-          </a>
+          </button>
         </div>
       </div>
 
@@ -110,13 +111,18 @@ export const ScanDetailPage: React.FC<Props> = ({ run, onBack }) => {
         </div>
       )}
 
+      {run.pqc_assessment.coverage && <section className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-5">
+        <h3 className="text-sm font-semibold">Scan paths at {formatDateTime(run.pqc_assessment.evaluated_at)}</h3>
+        <PathTable coverage={run.pqc_assessment.coverage} />
+        <p className="text-xs text-slate-400">Public validity uses NotBefore as an issuance estimate · {run.pqc_assessment.policy_version}. Renewal automation {run.agility_assessment?.renewal_automation || 'unverified'}.</p>
+      </section>}
       {/* 5-Dimension Enterprise Crypto-Agility Scorecard */}
       {run.agility_assessment && run.agility_assessment.dimensions?.length > 0 && (
         <div className="rounded-xl border border-violet-500/30 bg-slate-900/80 p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="text-sm font-semibold text-white">
-                Enterprise Crypto-Agility Scorecard — Grade {run.agility_assessment.grade} ({run.agility_assessment.score}/100)
+                Estimated readiness · Grade {run.agility_assessment.grade} ({run.agility_assessment.score}/100)
               </h3>
               <p className="text-xs text-slate-400">{run.agility_assessment.summary}</p>
             </div>
@@ -165,7 +171,7 @@ export const ScanDetailPage: React.FC<Props> = ({ run, onBack }) => {
                 <div className="font-semibold text-cyan-300">Mutual TLS (mTLS) CertificateRequest Detected</div>
                 <div className="flex flex-wrap gap-3 text-slate-300">
                   <span>Required: <strong>{p.mtls_details?.required ? 'YES' : 'Optional'}</strong></span>
-                  <span>Authenticated: <strong>{p.mtls_details?.authenticated ? 'YES' : 'No'}</strong></span>
+                  <span>Presented {p.mtls_details?.presented ? "yes" : "no"} · Request <strong>{p.mtls_details?.authenticated ? "confirmed" : "unconfirmed"} {p.mtls_details?.http_status}</strong></span>
                   <span>Accepts ML-DSA Client Certs: <strong>{p.mtls_details?.accepts_pqc_client_sig ? 'YES' : 'No'}</strong></span>
                 </div>
                 {(p.mtls_details?.acceptable_cas || []).length > 0 && (
@@ -269,21 +275,21 @@ export const ScanDetailPage: React.FC<Props> = ({ run, onBack }) => {
               mono
             />
             <MetaBox label="Cert CA Signature" value={auth.leaf_signature_algorithm || '-'} mono />
-            <MetaBox label="TLS Handshake Signature" value={auth.server_signature_scheme || '-'} mono />
+            <MetaBox label={`TLS signature · ${auth.server_signature_source || "unknown"}`} value={auth.server_signature_scheme || '-'} mono />
             <MetaBox
               label="CT & Trust"
               value={`${auth.chain_trusted ? `Trusted (${auth.trust_source || 'roots'})` : 'Untrusted'} • ${
                 auth.ct_not_applicable
                   ? 'Private PKI (CT N/A)'
-                  : auth.ct_compliant
+                  : run.pqc_assessment.ct_status === "verified"
                   ? `CT OK (${auth.ct_distinct_operators} ops)`
-                  : 'CT Fail'
+                  : 'CT unverified'
               }`}
             />
           </div>
 
           <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs">
-            <span className="text-slate-400">CA/B Forum Lifetime Agility</span>
+            <span className="text-slate-400">Certificate validity · selected leaf</span>
             <CABLifetimeBadge status={auth.cab_lifetime_status} days={auth.cert_lifetime_days} />
           </div>
 
@@ -338,7 +344,10 @@ export const ScanDetailPage: React.FC<Props> = ({ run, onBack }) => {
                         : p.transport.toUpperCase()}
                     </span>
                   </td>
-                  <td className="px-3 py-2.5 text-slate-300">{p.remote_ip}</td>
+                  <td className="px-3 py-2.5 text-slate-300">{p.remote_ip} · {p.probe_profile || 'default'}
+                    <div className="text-[11px] text-slate-400">{p.server_sig_scheme || 'unknown'} · {p.server_sig_source || 'unknown'}</div>
+                    <div className="text-[11px] text-slate-400">{formatDateTime(p.probed_at)}</div>
+                  </td>
                   {!p.reachable ? (
                     <td colSpan={7} className="px-3 py-2.5 text-rose-400 font-sans">
                       Unreachable: {p.error_message}
@@ -488,12 +497,12 @@ export const ScanDetailPage: React.FC<Props> = ({ run, onBack }) => {
             </h3>
             <span
               className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${
-                run.ct_compliant
+                run.pqc_assessment.ct_status === "verified"
                   ? 'bg-emerald-500/15 text-emerald-300'
                   : 'bg-rose-500/15 text-rose-300'
               }`}
             >
-              {run.ct_compliant ? 'CT Policy Compliant' : 'Non-Compliant'}
+              {run.pqc_assessment.ct_status || 'unverified'}
             </span>
           </div>
 
@@ -506,7 +515,7 @@ export const ScanDetailPage: React.FC<Props> = ({ run, onBack }) => {
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-semibold text-slate-100">{s.log_name}</span>
                     <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[10px] text-cyan-300">
-                      {s.source}
+                      {s.source} · {s.verification || "unverified"} · list {s.log_list_version || "unknown"}
                     </span>
                   </div>
                   <div className="mt-1 flex flex-wrap gap-3 text-slate-400">
@@ -515,7 +524,7 @@ export const ScanDetailPage: React.FC<Props> = ({ run, onBack }) => {
                     <span>Timestamp: {formatDateTime(s.sct_timestamp)}</span>
                   </div>
                   <div className="mt-1 font-mono text-[10px] text-slate-500 truncate">
-                    LogID: {s.log_id_base64}
+                    Leaf {s.cert_sha256} · Log {s.log_id_base64}
                   </div>
                 </div>
               ))}

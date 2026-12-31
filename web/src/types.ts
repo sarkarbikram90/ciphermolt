@@ -144,6 +144,8 @@ export interface CertificateRecord {
 }
 
 export interface SCTRecord {
+  verification?: string;
+  log_list_version?: string;
   id?: string;
   cert_sha256: string;
   source: string;
@@ -212,6 +214,8 @@ export interface MTLSDetails {
   requested: boolean;
   required: boolean;
   authenticated: boolean;
+  presented?: boolean;
+  http_status?: number;
   profile_used?: string;
   acceptable_cas?: string[];
   client_signature_schemes?: string[];
@@ -294,6 +298,7 @@ export interface AuthenticationAssessment {
   score: number;
   quantum_resistant_auth: boolean;
   server_signature_scheme?: string;
+  server_signature_source?: string;
   leaf_key_algorithm?: string;
   leaf_key_bits: number;
   leaf_signature_algorithm?: string;
@@ -312,7 +317,26 @@ export interface AuthenticationAssessment {
   recommendations: string[];
 }
 
+export interface Coverage {
+  required: number;
+  observed: number;
+  hybrid: number;
+  classical: number;
+  pure: number;
+  unknown: number;
+  mixed: number;
+  untrusted: number;
+  paths: {
+    id: string; target_id: string; profile: string; transport: string; remote_ip?: string;
+    observed_at: string; expires_at: string; result: string; trust: string;
+    reasons?: string[]; fingerprints?: string[]; ct: string; lifetime: string;
+  }[];
+}
+
 export interface DualPlanePQCAssessment {
+  coverage?: Coverage;
+  ct_status?: string;
+  policy_version?: string;
   overall_posture: string;
   overall_summary: string;
   confidentiality: ConfidentialityAssessment;
@@ -329,6 +353,7 @@ export interface AgilityDimension {
 }
 
 export interface CryptoAgilityAssessment {
+  renewal_automation?: string;
   score: number;
   grade: string;
   summary: string;
@@ -496,6 +521,7 @@ export interface CBOMComponent {
 }
 
 export interface CBOMDocument {
+  services?: { name: string }[];
   $schema: string;
   bomFormat: string;
   specVersion: string;

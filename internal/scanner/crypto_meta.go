@@ -138,7 +138,7 @@ func DeriveServerHandshakeSignature(tlsVersion uint16, leaf *domain.CertificateR
 		return leaf.PubKeyAlg, true, "protocol_derived"
 	case leaf.PubKeyAlg == "RSA":
 		if tlsVersion == tls.VersionTLS13 {
-			return "RSA-PSS (SHA-256/384)", false, "protocol_derived_rfc8446"
+			return "RSA-PSS (hash unknown)", false, "protocol_derived_rfc8446"
 		}
 		return "RSA-PKCS1v1.5 / RSA-PSS", false, "protocol_derived"
 	case leaf.PubKeyAlg == "ECDSA":

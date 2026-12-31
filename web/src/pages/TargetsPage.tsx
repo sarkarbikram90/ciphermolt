@@ -366,7 +366,7 @@ export const TargetsPage: React.FC<Props> = ({
               <th className="px-4 py-3">Endpoint & Scope</th>
               <th className="px-4 py-3">Transports / Proto</th>
               <th className="px-4 py-3">Overall PQC Posture</th>
-              <th className="px-4 py-3">Agility / C / A</th>
+              <th className="px-4 py-3">Est. readiness / C / A</th>
               <th className="px-4 py-3">Primary KEX</th>
               <th className="px-4 py-3">Issuers</th>
               <th className="px-4 py-3">Leaf Expiry</th>
@@ -448,7 +448,7 @@ export const TargetsPage: React.FC<Props> = ({
                         <div className="flex items-center gap-1.5">
                           <span
                             className="rounded bg-cyan-500/15 px-1.5 py-0.5 font-bold text-cyan-300"
-                            title={`Crypto-Agility Score: ${s.agility_score}/100`}
+                            title={`Estimated readiness: ${s.agility_score}/100`}
                           >
                             {s.agility_grade || `${s.agility_score}`}
                           </span>
@@ -503,13 +503,13 @@ export const TargetsPage: React.FC<Props> = ({
                           <RefreshCw className={`h-3.5 w-3.5 ${isBusy ? 'animate-spin' : ''}`} />
                         </button>
                         {s && (
-                          <a
-                            href={api.targetCBOMDownloadURL(t.id)}
+                          <button
+            onClick={() => void api.downloadCBOM(t.id)}
                             title="Download CycloneDX 1.6 CBOM"
                             className="rounded border border-slate-700 bg-slate-800 p-1.5 text-violet-300 hover:bg-slate-700"
                           >
                             <Download className="h-3.5 w-3.5" />
-                          </a>
+                          </button>
                         )}
                         <button
                           onClick={() => void handleDelete(t)}

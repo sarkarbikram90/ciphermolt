@@ -113,6 +113,7 @@ func TestPrivatePKIMTLSAndCryptoAgilityEndToEnd(t *testing.T) {
 		Certificates:     []tls.Certificate{srvCert},
 		ClientCAs:        caPool,
 		ClientAuth:       tls.RequireAndVerifyClientCert,
+		NextProtos:       []string{"http/1.1"},
 		MinVersion:       tls.VersionTLS13,
 		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519},
 	})
@@ -129,7 +130,14 @@ func TestPrivatePKIMTLSAndCryptoAgilityEndToEnd(t *testing.T) {
 			}
 			go func(conn net.Conn) {
 				defer conn.Close()
-				_ = conn.(*tls.Conn).Handshake()
+				if conn.(*tls.Conn).Handshake() == nil {
+					_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+					buf := make([]byte, 512)
+					n, _ := conn.Read(buf)
+					if strings.HasPrefix(string(buf[:n]), "HEAD / ") {
+						_, _ = conn.Write([]byte("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"))
+					}
+				}
 			}(c)
 		}
 	}()
@@ -187,6 +195,9 @@ func TestPrivatePKIMTLSAndCryptoAgilityEndToEnd(t *testing.T) {
 	}
 	if !runWithMTLS.PQCAssessment.Confidentiality.HNDLProtected {
 		t.Fatalf("expected X25519MLKEM768 hybrid PQC over loopback TLS 1.3")
+	}
+	if !runWithMTLS.Probes[0].MTLSAuthenticated || runWithMTLS.Probes[0].MTLSDetails.HTTPStatus != 204 {
+		t.Fatalf("expected confirmed client request %+v", runWithMTLS.Probes[0].MTLSDetails)
 	}
 	if runWithMTLS.AgilityAssessment.Score < 85 {
 		t.Fatalf("expected high agility score (>=85) for 30-day short-lived hybrid PQC internal service, got %d (%s)", runWithMTLS.AgilityAssessment.Score, runWithMTLS.AgilityAssessment.Grade)
@@ -321,7 +332,7 @@ func TestSSHProbePQCKEXINIT(t *testing.T) {
 
 		// Build RFC 4253 SSH_MSG_KEXINIT payload.
 		var payload []byte
-		payload = append(payload, 20)           // SSH_MSG_KEXINIT
+		payload = append(payload, 20)                  // SSH_MSG_KEXINIT
 		payload = append(payload, make([]byte, 16)...) // random cookie
 		appendNameList := func(s string) {
 			b := make([]byte, 4)

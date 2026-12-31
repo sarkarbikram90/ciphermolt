@@ -255,13 +255,21 @@ func printReport(run *domain.ScanRun) {
 	}
 	fmt.Printf(" Transports          : TCP=%t | QUIC/HTTP/3=%t | Divergence=%t\n", run.TCPReachable, run.QUICReachable, run.TransportDivergence)
 	fmt.Printf(" Observed Issuers    : %s (Multi-Issuer=%t)\n", dashEmpty(strings.Join(run.ObservedIssuers, " | ")), run.MultiIssuerDetected)
-	fmt.Printf(" CT Compliance       : %t (Private PKI N/A=%t)\n", run.CTCompliant, run.PQCAssessment.Authentication.CTNotApplicable)
+	fmt.Printf(" CT evidence         : %s\n", run.PQCAssessment.CTStatus)
+	cov := run.PQCAssessment.Coverage
+	fmt.Printf(" Scan paths: observed %d/%d, hybrid %d/%d, pure %d, classical %d, mixed %d, unknown %d, trust failures %d\n", cov.Observed, cov.Required, cov.Hybrid, cov.Required, cov.Pure, cov.Classical, cov.Mixed, cov.Unknown, cov.Untrusted)
+	for _, ev := range cov.Paths {
+		fmt.Printf(" %s trust=%s evidence=%s leaf=%s %s\n", ev.ID, ev.Trust, ev.Result, strings.Join(ev.Fingerprints, ","), strings.Join(ev.Reasons, ", "))
+	}
+	for _, p := range run.Probes {
+		fmt.Printf(" %s %s [%s] trusted=%t signature=%s (%s) at %s\n", p.Transport, p.RemoteIP, p.ProbeProfile, p.Trusted, p.ServerSigScheme, p.ServerSigSource, p.ProbedAt.UTC().Format(time.RFC3339))
+	}
 
 	pqc := run.PQCAssessment
 	fmt.Printf("\n[Dual-Plane Post-Quantum Assessment]\n")
 	fmt.Printf(" Overall Posture     : %s\n", pqc.OverallPosture)
 	fmt.Printf(" Summary             : %s\n", pqc.OverallSummary)
-	fmt.Printf(" 1. Confidentiality  : %-24s (Score: %d/100 | HNDL Protected: %t | Parity: %s)\n",
+	fmt.Printf(" 1. Confidentiality  : %-24s (Score: %d/100 | All scan paths PQC: %t | Parity: %s)\n",
 		pqc.Confidentiality.Status, pqc.Confidentiality.Score, pqc.Confidentiality.HNDLProtected, pqc.Confidentiality.TransportParity)
 	fmt.Printf("    TCP KEX=%-22s QUIC KEX=%-18s Cipher=%s\n",
 		dashEmpty(pqc.Confidentiality.TCPNegotiatedGroup), dashEmpty(pqc.Confidentiality.QUICNegotiatedGroup), dashEmpty(pqc.Confidentiality.SymmetricCipher))
@@ -269,8 +277,8 @@ func printReport(run *domain.ScanRun) {
 		pqc.Authentication.Status, pqc.Authentication.Score, pqc.Authentication.QuantumResistantAuth, pqc.Authentication.ChainTrusted, dashEmpty(pqc.Authentication.TrustSource))
 
 	ag := run.AgilityAssessment
-	fmt.Printf("\n[Enterprise Crypto-Agility Scorecard]\n")
-	fmt.Printf(" Agility Score       : %d/100 (Grade %s)\n", ag.Score, ag.Grade)
+	fmt.Printf("\n[Estimated readiness / renewal automation unverified]\n")
+	fmt.Printf(" Readiness           : %d/100 (Grade %s)\n", ag.Score, ag.Grade)
 	for _, d := range ag.Dimensions {
 		fmt.Printf("  - %-24s %2d/%-2d [%-8s] %s\n", d.Name, d.Score, d.Max, d.Status, d.Summary)
 	}

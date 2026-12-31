@@ -44,11 +44,22 @@ spec:
     spec:
       automountServiceAccountToken: false
       securityContext:
+        fsGroup: 65532
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
+      volumes:
+        - name: mtls
+          secret:
+            secretName: keypath-mtls
+            optional: true
+            defaultMode: 0440
       containers:
         - name: api
+          volumeMounts:
+            - name: mtls
+              mountPath: /etc/keypath/mtls
+              readOnly: true
           image: ghcr.io/sarkarbikram90/keypath-discovery-api:v1.1.0
           ports:
             - name: http
@@ -148,11 +159,22 @@ spec:
     spec:
       automountServiceAccountToken: false
       securityContext:
+        fsGroup: 65532
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
+      volumes:
+        - name: mtls
+          secret:
+            secretName: keypath-mtls
+            optional: true
+            defaultMode: 0440
       containers:
         - name: worker
+          volumeMounts:
+            - name: mtls
+              mountPath: /etc/keypath/mtls
+              readOnly: true
           image: ghcr.io/sarkarbikram90/keypath-discovery-worker:v1.1.0
           ports:
             - name: metrics

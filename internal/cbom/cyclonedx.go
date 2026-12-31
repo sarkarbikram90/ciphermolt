@@ -12,6 +12,7 @@ import (
 
 // Document models a CycloneDX 1.6 Cryptographic Bill of Materials (CBOM).
 type Document struct {
+	Services     []Service    `json:"services,omitempty"`
 	Schema       string       `json:"$schema"`
 	BOMFormat    string       `json:"bomFormat"`
 	SpecVersion  string       `json:"specVersion"`
@@ -22,6 +23,12 @@ type Document struct {
 	Dependencies []Dependency `json:"dependencies"`
 }
 
+type Service struct {
+	BOMRef      string     `json:"bom-ref"`
+	Name        string     `json:"name"`
+	Description string     `json:"description,omitempty"`
+	Properties  []Property `json:"properties,omitempty"`
+}
 type Metadata struct {
 	Timestamp string     `json:"timestamp"`
 	Tools     Tools      `json:"tools"`
@@ -161,18 +168,17 @@ func GenerateFromScanRuns(scopeName string, runs []*domain.ScanRun) Document {
 			continue
 		}
 		endpointLabel := fmt.Sprintf("%s:%d", run.Hostname, run.Port)
-		svcRef := "endpoint:" + sanitizeRef(endpointLabel)
+		svcRef := "endpoint:" + sanitizeRef(endpointLabel) + ":" + run.ID.String()
 
-		addComp(Component{
+		doc.Services = append(doc.Services, Service{
 			BOMRef:      svcRef,
-			Type:        "service",
 			Name:        endpointLabel,
 			Description: run.PQCAssessment.OverallSummary,
 			Properties: []Property{
 				{Name: "keypath:exposure", Value: string(run.Exposure)},
 				{Name: "keypath:protocol", Value: string(run.Protocol)},
-				{Name: "keypath:agility:score", Value: fmt.Sprintf("%d", run.AgilityAssessment.Score)},
-				{Name: "keypath:agility:grade", Value: run.AgilityAssessment.Grade},
+				{Name: "keypath:estimated_readiness:score", Value: fmt.Sprintf("%d", run.AgilityAssessment.Score)},
+				{Name: "keypath:estimated_readiness:grade", Value: run.AgilityAssessment.Grade},
 				{Name: "keypath:pqc:overall_posture", Value: string(run.PQCAssessment.OverallPosture)},
 				{Name: "keypath:pqc:confidentiality_status", Value: string(run.PQCAssessment.Confidentiality.Status)},
 				{Name: "keypath:pqc:confidentiality_score", Value: fmt.Sprintf("%d", run.PQCAssessment.Confidentiality.Score)},
@@ -183,7 +189,16 @@ func GenerateFromScanRuns(scopeName string, runs []*domain.ScanRun) Document {
 				{Name: "keypath:transport:divergence", Value: fmt.Sprintf("%t", run.TransportDivergence)},
 				{Name: "keypath:transport:parity", Value: run.PQCAssessment.Confidentiality.TransportParity},
 				{Name: "keypath:issuer:multi_issuer_detected", Value: fmt.Sprintf("%t", run.MultiIssuerDetected)},
-				{Name: "keypath:ct:compliant", Value: fmt.Sprintf("%t", run.CTCompliant)},
+				{Name: "keypath:ct:status", Value: firstNonEmpty(run.PQCAssessment.CTStatus, "unverified")},
+				{Name: "keypath:policy", Value: run.PQCAssessment.PolicyVersion},
+				{Name: "keypath:paths:required", Value: fmt.Sprint(run.PQCAssessment.Coverage.Required)},
+				{Name: "keypath:paths:observed", Value: fmt.Sprint(run.PQCAssessment.Coverage.Observed)},
+				{Name: "keypath:paths:classical", Value: fmt.Sprint(run.PQCAssessment.Coverage.Classical)},
+				{Name: "keypath:paths:mixed", Value: fmt.Sprint(run.PQCAssessment.Coverage.Mixed)},
+				{Name: "keypath:paths:pure", Value: fmt.Sprint(run.PQCAssessment.Coverage.Pure)},
+				{Name: "keypath:paths:untrusted", Value: fmt.Sprint(run.PQCAssessment.Coverage.Untrusted)},
+				{Name: "keypath:paths:hybrid", Value: fmt.Sprint(run.PQCAssessment.Coverage.Hybrid)},
+				{Name: "keypath:paths:unknown", Value: fmt.Sprint(run.PQCAssessment.Coverage.Unknown)},
 			},
 		})
 		addDep(doc.Metadata.Component.BOMRef, svcRef)
@@ -192,7 +207,7 @@ func GenerateFromScanRuns(scopeName string, runs []*domain.ScanRun) Document {
 		certMap := make(map[string]domain.CertificateRecord, len(run.Certificates))
 		for _, cert := range run.Certificates {
 			certMap[cert.CertSHA256] = cert
-			certRef := "cert:" + cert.CertSHA256[:min(16, len(cert.CertSHA256))]
+			certRef := "cert:" + cert.CertSHA256
 
 			sigAlgComp := buildAlgorithmComponent(cert.SigAlg, "signature")
 			addComp(sigAlgComp)
@@ -239,8 +254,8 @@ func GenerateFromScanRuns(scopeName string, runs []*domain.ScanRun) Document {
 			addDep(certRef, pubAlgComp.BOMRef)
 		}
 
-		// Add protocol components for each reachable transport probe (deduplicated per transport/version/kex/cipher).
-		for _, p := range run.Probes {
+		// Add protocol components for each reachable transport probe (one reference per observation).
+		for index, p := range run.Probes {
 			if !p.Reachable {
 				continue
 			}
@@ -249,7 +264,7 @@ func GenerateFromScanRuns(scopeName string, runs []*domain.ScanRun) Document {
 			transportName := "TCP TLS"
 			switch p.Transport {
 			case domain.TransportQUICHTTP3:
-				protoType = "quic"
+				protoType = "tls"
 				transportName = "QUIC/HTTP/3"
 			case domain.TransportSSH:
 				protoType = "ssh"
@@ -264,13 +279,7 @@ func GenerateFromScanRuns(scopeName string, runs []*domain.ScanRun) Document {
 				transportName = "MySQL STARTTLS"
 			}
 
-			protoRef := fmt.Sprintf("protocol:%s:%s:%s:%s",
-				sanitizeRef(endpointLabel),
-				p.Transport,
-				sanitizeRef(p.TLSVersion),
-				sanitizeRef(p.KeyExchangeGroup),
-			)
-
+			protoRef := fmt.Sprintf("protocol:%s:%s:%d", svcRef, p.ID, index)
 			var cryptoRefs []string
 			var suiteAlgRefs []string
 
@@ -298,14 +307,14 @@ func GenerateFromScanRuns(scopeName string, runs []*domain.ScanRun) Document {
 			}
 
 			if p.LeafCertSHA256 != "" {
-				leafRef := "cert:" + p.LeafCertSHA256[:min(16, len(p.LeafCertSHA256))]
+				leafRef := "cert:" + p.LeafCertSHA256
 				cryptoRefs = append(cryptoRefs, leafRef)
 				addDep(protoRef, leafRef)
 				addDep(svcRef, leafRef)
 			}
 			for _, chainSHA := range p.ChainSHA256Order {
 				if len(chainSHA) >= 16 {
-					addDep(svcRef, "cert:"+chainSHA[:16])
+					addDep(svcRef, "cert:"+chainSHA)
 				}
 			}
 
@@ -337,6 +346,15 @@ func GenerateFromScanRuns(scopeName string, runs []*domain.ScanRun) Document {
 					{Name: "keypath:kex_is_hybrid", Value: fmt.Sprintf("%t", p.KeyExchangeIsHybrid)},
 					{Name: "keypath:hello_retry_request", Value: fmt.Sprintf("%t", p.HelloRetryRequest)},
 					{Name: "keypath:server_sig_scheme", Value: p.ServerSigScheme},
+					{Name: "keypath:trust_error", Value: p.VerifyError},
+					{Name: "keypath:signature_method", Value: signatureMethod(p.ServerSigSource)},
+					{Name: "keypath:signature_source", Value: firstNonEmpty(p.ServerSigSource, "unknown")},
+					{Name: "keypath:observed_at", Value: p.ProbedAt.UTC().Format(time.RFC3339Nano)},
+					{Name: "keypath:expires_at", Value: p.ProbedAt.Add(domain.EvidenceTTL).UTC().Format(time.RFC3339Nano)},
+					{Name: "keypath:probe_id", Value: p.ID.String()},
+					{Name: "keypath:client_profile", Value: p.ProbeProfile},
+					{Name: "keypath:remote_ip", Value: p.RemoteIP},
+					{Name: "keypath:leaf_sha256", Value: p.LeafCertSHA256},
 					{Name: "keypath:trusted", Value: fmt.Sprintf("%t", p.Trusted)},
 				},
 			})
@@ -579,4 +597,15 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func signatureMethod(source string) string {
+	switch {
+	case strings.HasPrefix(source, "protocol_derived"):
+		return "inferred"
+	case strings.HasPrefix(source, "observed"):
+		return "observed"
+	default:
+		return "unknown"
+	}
 }

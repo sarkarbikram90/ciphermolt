@@ -100,6 +100,15 @@ func (e *Engine) ScanTargetWithContext(
 		DriftEvents:     []domain.DriftEvent{},
 	}
 
+	if target.MTLSProfileID != nil && pctx.ClientCert == nil && pctx.ConfigError == "" {
+		pctx.ConfigError = "Configured mTLS identity unavailable"
+	}
+	if target.CABundleID != nil && pctx.CustomRoots == nil && pctx.ConfigError == "" {
+		pctx.ConfigError = "Configured CA bundle unavailable"
+	}
+	if pctx.ConfigError != "" {
+		return e.failRun(run, target, start, pctx.ConfigError)
+	}
 	sni := target.EffectiveSNI()
 
 	// 1. Resolve DNS records and enforce SSRF / Cloud Metadata / CIDR allowlist BEFORE any dial!
@@ -138,7 +147,6 @@ func (e *Engine) ScanTargetWithContext(
 	// 3. Deduplicate observed certificates, collect issuers, check transport & CT status.
 	certsBySHA := make(map[string]domain.CertificateRecord)
 	issuerSet := make(map[string]struct{})
-	anyCTCompliant := target.Exposure == domain.ExposureInternal || target.Protocol == domain.ProtocolSSH
 
 	for _, p := range probes {
 		if !p.Reachable {
@@ -155,11 +163,7 @@ func (e *Engine) ScanTargetWithContext(
 		if leaf, ok := certsBySHA[p.LeafCertSHA256]; ok {
 			issuerLabel := nonEmpty(leaf.IssuerCN, leaf.IssuerOrg)
 			issuerSet[issuerLabel] = struct{}{}
-			if target.Exposure != domain.ExposureInternal {
-				if okCT, _, _ := EvaluateCTCompliance(p.SCTs, leaf.LifetimeDays); okCT {
-					anyCTCompliant = true
-				}
-			}
+
 		}
 	}
 
@@ -185,9 +189,15 @@ func (e *Engine) ScanTargetWithContext(
 	run.Certificates = certs
 	run.ObservedIssuers = issuers
 	run.MultiIssuerDetected = len(issuers) > 1
-	run.CTCompliant = anyCTCompliant
+
 	run.TransportDivergence, run.TransportDivergenceReasons = ComputeTransportDivergence(probes, certsBySHA)
 	run.PQCAssessment = AssessDualPlanePQCWithPolicy(probes, certsBySHA, target.Exposure, target.Protocol, completed)
+	for i := range run.PQCAssessment.Coverage.Paths {
+		p := &run.PQCAssessment.Coverage.Paths[i]
+		p.TargetID = target.ID
+		p.RunID = run.ID
+	}
+	run.CTCompliant = run.PQCAssessment.CTStatus == "verified"
 	run.DriftEvents = DetectDriftEvents(target, run, previousRun, certsBySHA, completed)
 	run.AgilityAssessment = AssessCryptoAgility(target, run, certsBySHA)
 	run.CompletedAt = &completed
@@ -340,6 +350,30 @@ func (e *Engine) failRun(run *domain.ScanRun, target domain.Target, start time.T
 	run.DurationMS = int(completed.Sub(start).Milliseconds())
 	run.ErrorMessage = msg
 	run.PQCAssessment = AssessDualPlanePQCWithPolicy(nil, nil, target.Exposure, target.Protocol, completed)
+	var paths []domain.Path
+	add := func(t domain.Transport) {
+		paths = append(paths, domain.Path{ID: string(t), TargetID: target.ID, Transport: t, Profile: "default", RequireMTLS: target.MTLSProfileID != nil})
+	}
+	switch target.Protocol {
+	case domain.ProtocolTLS:
+		if target.EnableTCP {
+			add(domain.TransportTCPTLS)
+		}
+		if target.EnableQUIC {
+			add(domain.TransportQUICHTTP3)
+		}
+	case domain.ProtocolSSH:
+		add(domain.TransportSSH)
+	default:
+		add(domain.Transport("starttls_" + string(target.Protocol)))
+	}
+	c := EvaluatePaths(paths, nil, completed, domain.EvidenceTTL)
+	for i := range c.Paths {
+		c.Paths[i].RunID = run.ID
+		c.Paths[i].Reasons = []string{msg}
+	}
+	run.PQCAssessment.Coverage = c
+	run.PQCAssessment.OverallSummary = msg
 	run.AgilityAssessment = AssessCryptoAgility(target, run, nil)
 	return run
 }
