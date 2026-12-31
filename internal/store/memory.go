@@ -138,6 +138,7 @@ func (m *MemoryStore) CreateMTLSProfile(_ context.Context, p domain.MTLSProfile)
 	}
 	now := time.Now().UTC()
 	p.Name = name
+	p.CertSourceRedacted = scanner.RedactSource(p.CertSource)
 	p.KeySourceID = scanner.RedactSource(p.KeySource)
 	p.CreatedAt = now
 	p.UpdatedAt = now
@@ -160,6 +161,7 @@ func (m *MemoryStore) ListMTLSProfiles(_ context.Context) ([]domain.MTLSProfile,
 	defer m.mu.RUnlock()
 	out := make([]domain.MTLSProfile, 0, len(m.mtlsProfiles))
 	for _, p := range m.mtlsProfiles {
+		p.CertSourceRedacted = scanner.RedactSource(p.CertSource)
 		p.KeySourceID = scanner.RedactSource(p.KeySource)
 		out = append(out, p)
 	}

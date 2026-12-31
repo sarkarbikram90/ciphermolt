@@ -4,11 +4,14 @@ import (
 	"context"
 	"crypto/x509"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/sarkarbikram90/keypath-discovery/internal/api"
 	"github.com/sarkarbikram90/keypath-discovery/internal/config"
 	"github.com/sarkarbikram90/keypath-discovery/internal/scanner"
@@ -20,6 +23,20 @@ import (
 func main() {
 	cfg := config.Load()
 	logger := newLogger(cfg.LogLevel)
+
+	// Fail closed in production if authentication is left disabled without explicit opt-in.
+	if strings.EqualFold(cfg.Environment, "production") &&
+		strings.EqualFold(cfg.AuthMode, "none") &&
+		!cfg.AllowInsecureNoAuth {
+		logger.Error("refusing to start in production with KEYPATH_AUTH_MODE=none; configure KEYPATH_AUTH_MODE=apikey|jwt or set KEYPATH_ALLOW_INSECURE_NO_AUTH=true for local development")
+		os.Exit(1)
+	}
+
+	// Confine mTLS file:/env: secret sources strictly before serving any request.
+	scanner.ConfigureMTLSPolicy(scanner.MTLSLoaderPolicy{
+		AllowedDir: cfg.MTLSAllowedDir,
+		EnvPrefix:  scanner.DefaultMTLSEnvPrefix,
+	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -78,6 +95,22 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Serve Prometheus /metrics on dedicated internal listener separate from public API port.
+	if cfg.MetricsAddr != "" && cfg.MetricsAddr != "disabled" {
+		mMux := http.NewServeMux()
+		mMux.Handle("/metrics", promhttp.Handler())
+		metricsSrv := &http.Server{Addr: cfg.MetricsAddr, Handler: mMux, ReadHeaderTimeout: 5 * time.Second}
+		go func() {
+			logger.Info("API internal metrics server listening", "addr", cfg.MetricsAddr)
+			_ = metricsSrv.ListenAndServe()
+		}()
+		defer func() {
+			sCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = metricsSrv.Shutdown(sCtx)
+		}()
+	}
+
 	engine := scanner.NewEngine(scanner.EngineOptions{
 		ProbeTimeout:       cfg.ProbeTimeout,
 		MaxIPsPerTarget:    cfg.MaxIPsPerTarget,
@@ -98,7 +131,12 @@ func main() {
 		go runner.Start(ctx)
 	}
 
-	srv := api.NewServer(repo, engine, ctMonitor, cfg.CORSOrigins, cfg.RateLimitPerMin, logger, auth)
+	srv := api.NewServer(
+		repo, engine, ctMonitor, cfg.CORSOrigins, cfg.RateLimitPerMin, logger,
+		api.WithAuthenticator(auth),
+		api.WithTrustedProxies(cfg.TrustedProxies),
+		api.WithMaxSyncScans(cfg.MaxSyncScans),
+	)
 	if err := api.StartHTTPServer(ctx, cfg.HTTPAddr, srv, logger); err != nil {
 		logger.Error("API server exited with error", "err", err)
 		os.Exit(1)

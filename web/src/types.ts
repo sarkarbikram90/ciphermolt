@@ -25,7 +25,7 @@ export interface MTLSProfile {
   id: string;
   name: string;
   description: string;
-  cert_source: string;
+  cert_source_redacted?: string;
   key_source_redacted?: string;
   subject_cn: string;
   issuer_cn: string;

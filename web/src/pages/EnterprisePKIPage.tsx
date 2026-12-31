@@ -254,7 +254,7 @@ export const EnterprisePKIPage: React.FC = () => {
               />
             </div>
             <p className="text-[11px] text-slate-500">
-              Zero-secret architecture: Keypath references mounted Kubernetes Secrets / SPIFFE SVIDs or env vars at runtime and never stores raw private keys in PostgreSQL.
+              Zero-secret confinement: <code>file:</code> paths must stay inside <code>KEYPATH_MTLS_ALLOWED_DIR</code> (default <code>/etc/keypath/mtls</code>) and <code>env:</code> vars must use the <code>KEYPATH_MTLS_</code> prefix. Raw paths and keys are redacted in API responses.
             </p>
             <button
               type="submit"
@@ -273,7 +273,7 @@ export const EnterprisePKIPage: React.FC = () => {
                   <div className="space-y-1">
                     <div className="font-semibold text-white">{p.name}</div>
                     <div className="font-mono text-[11px] text-slate-400">
-                      Cert: {p.cert_source} • Key: {p.key_source_redacted || '***'}
+                      Cert: {p.cert_source_redacted || 'file:***'} • Key: {p.key_source_redacted || 'file:***'}
                     </div>
                     {p.subject_cn && (
                       <div className="text-[11px] text-emerald-300">

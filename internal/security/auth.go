@@ -97,7 +97,10 @@ func NewAuthenticator(cfg AuthConfig, logger *slog.Logger) (*Authenticator, erro
 		logger:    logger,
 	}
 
-	if mode == "apikey" {
+	switch mode {
+	case "none":
+		// Caller (cmd/api) enforces fail-closed check in production mode.
+	case "apikey":
 		for idx, pair := range strings.Split(cfg.APIKeysRaw, ",") {
 			pair = strings.TrimSpace(pair)
 			if pair == "" {
@@ -111,19 +114,25 @@ func NewAuthenticator(cfg AuthConfig, logger *slog.Logger) (*Authenticator, erro
 			if roleRank(role) == 0 {
 				return nil, fmt.Errorf("unknown role %q in KEYPATH_API_KEYS", parts[0])
 			}
+			keyVal := strings.TrimSpace(parts[1])
+			if len(keyVal) < 6 {
+				return nil, fmt.Errorf("API key #%d is too short", idx+1)
+			}
 			a.apiKeys = append(a.apiKeys, apiKeyEntry{
 				role: role,
-				key:  strings.TrimSpace(parts[1]),
+				key:  keyVal,
 				name: fmt.Sprintf("apikey-%s-%d", role, idx+1),
 			})
 		}
 		if len(a.apiKeys) == 0 {
 			return nil, errors.New("KEYPATH_AUTH_MODE=apikey requires at least one entry in KEYPATH_API_KEYS")
 		}
-	} else if mode == "jwt" {
-		if len(a.jwtSecret) < 16 {
-			return nil, errors.New("KEYPATH_AUTH_MODE=jwt requires KEYPATH_JWT_SECRET (>= 16 chars)")
+	case "jwt":
+		if len(a.jwtSecret) < 32 {
+			return nil, errors.New("KEYPATH_AUTH_MODE=jwt requires KEYPATH_JWT_SECRET (>= 32 bytes for HS256)")
 		}
+	default:
+		return nil, fmt.Errorf("unsupported KEYPATH_AUTH_MODE %q (expected none, apikey, or jwt)", mode)
 	}
 
 	return a, nil
@@ -215,8 +224,9 @@ func (a *Authenticator) verifyAPIKey(r *http.Request) (Principal, error) {
 			token = strings.TrimSpace(authHdr[7:])
 		}
 	}
-	if token == "" {
-		// Allow SSE EventSource clients to supply ?api_key=... when EventSource headers aren't available.
+	// Restrict query-string credentials strictly to the EventSource SSE endpoint
+	// (browser EventSource API does not allow custom headers).
+	if token == "" && r.URL.Path == "/api/v1/events/stream" {
 		token = strings.TrimSpace(r.URL.Query().Get("api_key"))
 	}
 	if token == "" {
@@ -224,14 +234,19 @@ func (a *Authenticator) verifyAPIKey(r *http.Request) (Principal, error) {
 	}
 
 	tokenBytes := []byte(token)
-	for _, entry := range a.apiKeys {
-		if subtle.ConstantTimeCompare(tokenBytes, []byte(entry.key)) == 1 {
-			return Principal{
-				Subject:    entry.name,
-				Role:       entry.role,
-				AuthMethod: "apikey",
-			}, nil
+	var matched *apiKeyEntry
+	// Always scan all configured entries to avoid timing leaks on list position.
+	for i := range a.apiKeys {
+		if subtle.ConstantTimeCompare(tokenBytes, []byte(a.apiKeys[i].key)) == 1 {
+			matched = &a.apiKeys[i]
 		}
+	}
+	if matched != nil {
+		return Principal{
+			Subject:    matched.name,
+			Role:       matched.role,
+			AuthMethod: "apikey",
+		}, nil
 	}
 	return Principal{}, errors.New("invalid API key")
 }
@@ -241,13 +256,39 @@ type jwtHeader struct {
 	Typ string `json:"typ"`
 }
 
+// audienceClaim supports RFC 7519 string OR string-array "aud" claims.
+type audienceClaim []string
+
+func (ac *audienceClaim) UnmarshalJSON(data []byte) error {
+	var single string
+	if err := json.Unmarshal(data, &single); err == nil {
+		*ac = []string{single}
+		return nil
+	}
+	var multi []string
+	if err := json.Unmarshal(data, &multi); err == nil {
+		*ac = multi
+		return nil
+	}
+	return errors.New("invalid aud claim")
+}
+
+func (ac audienceClaim) contains(target string) bool {
+	for _, a := range ac {
+		if a == target {
+			return true
+		}
+	}
+	return false
+}
+
 type jwtClaims struct {
-	Sub  string `json:"sub"`
-	Role string `json:"role"`
-	Iss  string `json:"iss"`
-	Aud  string `json:"aud"`
-	Exp  int64  `json:"exp"`
-	Nbf  int64  `json:"nbf"`
+	Sub  string        `json:"sub"`
+	Role string        `json:"role"`
+	Iss  string        `json:"iss"`
+	Aud  audienceClaim `json:"aud"`
+	Exp  int64         `json:"exp"`
+	Nbf  int64         `json:"nbf"`
 }
 
 func (a *Authenticator) verifyJWT(r *http.Request) (Principal, error) {
@@ -256,7 +297,8 @@ func (a *Authenticator) verifyJWT(r *http.Request) (Principal, error) {
 	if strings.HasPrefix(strings.ToLower(authHdr), "bearer ") {
 		token = strings.TrimSpace(authHdr[7:])
 	}
-	if token == "" {
+	// Restrict query-string JWTs strictly to the SSE stream endpoint.
+	if token == "" && r.URL.Path == "/api/v1/events/stream" {
 		token = strings.TrimSpace(r.URL.Query().Get("token"))
 	}
 	if token == "" {
@@ -296,7 +338,11 @@ func (a *Authenticator) verifyJWT(r *http.Request) (Principal, error) {
 	}
 
 	now := time.Now().Unix()
-	if claims.Exp > 0 && now > claims.Exp {
+	// Strictly require exp claim — reject non-expiring JWTs.
+	if claims.Exp <= 0 {
+		return Principal{}, errors.New("JWT missing required exp claim")
+	}
+	if now > claims.Exp {
 		return Principal{}, errors.New("JWT expired")
 	}
 	if claims.Nbf > 0 && now < claims.Nbf {
@@ -305,7 +351,7 @@ func (a *Authenticator) verifyJWT(r *http.Request) (Principal, error) {
 	if a.jwtIssuer != "" && claims.Iss != a.jwtIssuer {
 		return Principal{}, errors.New("JWT issuer mismatch")
 	}
-	if a.jwtAud != "" && claims.Aud != a.jwtAud {
+	if a.jwtAud != "" && !claims.Aud.contains(a.jwtAud) {
 		return Principal{}, errors.New("JWT audience mismatch")
 	}
 
@@ -327,13 +373,21 @@ func (a *Authenticator) verifyJWT(r *http.Request) (Principal, error) {
 
 // SignHS256JWT is a helper for tests and local CLI token generation.
 func SignHS256JWT(secret string, sub string, role Role, iss, aud string, ttl time.Duration) string {
+	var audClaim audienceClaim
+	if aud != "" {
+		audClaim = audienceClaim{aud}
+	}
+	var exp int64
+	if ttl > 0 {
+		exp = time.Now().Add(ttl).Unix()
+	}
 	hdr, _ := json.Marshal(jwtHeader{Alg: "HS256", Typ: "JWT"})
 	claims, _ := json.Marshal(jwtClaims{
 		Sub:  sub,
 		Role: string(role),
 		Iss:  iss,
-		Aud:  aud,
-		Exp:  time.Now().Add(ttl).Unix(),
+		Aud:  audClaim,
+		Exp:  exp,
 	})
 	p0 := base64.RawURLEncoding.EncodeToString(hdr)
 	p1 := base64.RawURLEncoding.EncodeToString(claims)

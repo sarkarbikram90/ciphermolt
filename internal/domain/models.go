@@ -151,18 +151,20 @@ type CABundle struct {
 
 // MTLSProfile references a zero-secret client certificate & private key source (file: or env:)
 // used when probing mTLS-protected internal enterprise services.
+// Raw source paths and environment variable names are redacted in HTTP API responses.
 type MTLSProfile struct {
-	ID          uuid.UUID  `json:"id"`
-	Name        string     `json:"name"`
-	Description string     `json:"description"`
-	CertSource  string     `json:"cert_source"` // e.g. file:/etc/keypath/mtls/client.crt or env:KEYPATH_MTLS_CERT
-	KeySource   string     `json:"-"`           // NEVER serialized to HTTP JSON responses
-	KeySourceID string     `json:"key_source_redacted,omitempty"`
-	SubjectCN   string     `json:"subject_cn"`
-	IssuerCN    string     `json:"issuer_cn"`
-	NotAfter    *time.Time `json:"not_after,omitempty"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
+	ID                 uuid.UUID  `json:"id"`
+	Name               string     `json:"name"`
+	Description        string     `json:"description"`
+	CertSource         string     `json:"-"` // NEVER exposed raw over HTTP API
+	CertSourceRedacted string     `json:"cert_source_redacted,omitempty"`
+	KeySource          string     `json:"-"` // NEVER exposed raw over HTTP API
+	KeySourceID        string     `json:"key_source_redacted,omitempty"`
+	SubjectCN          string     `json:"subject_cn"`
+	IssuerCN           string     `json:"issuer_cn"`
+	NotAfter           *time.Time `json:"not_after,omitempty"`
+	CreatedAt          time.Time  `json:"created_at"`
+	UpdatedAt          time.Time  `json:"updated_at"`
 }
 
 // Target defines a public or internal enterprise endpoint monitored by Keypath Discovery.

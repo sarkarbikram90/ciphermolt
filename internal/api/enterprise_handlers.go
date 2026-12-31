@@ -36,7 +36,7 @@ func (s *Server) handleSecurityPolicy(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListCABundles(w http.ResponseWriter, r *http.Request) {
 	bundles, err := s.repo.ListCABundles(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "list CA bundles", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ca_bundles": bundles})
@@ -91,7 +91,7 @@ func (s *Server) handleDeleteCABundle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "CA bundle not found")
 		return
 	} else if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "delete CA bundle", err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -104,7 +104,7 @@ func (s *Server) handleDeleteCABundle(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListMTLSProfiles(w http.ResponseWriter, r *http.Request) {
 	profiles, err := s.repo.ListMTLSProfiles(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "list mTLS profiles", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"mtls_profiles": profiles})
@@ -126,8 +126,12 @@ func (s *Server) handleCreateMTLSProfile(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "name is required")
 		return
 	}
-	if !isValidSourceRef(req.CertSource) || !isValidSourceRef(req.KeySource) {
-		writeError(w, http.StatusBadRequest, "cert_source and key_source must start with 'file:' or 'env:' (raw private keys are never stored in the database)")
+	if err := scanner.ValidateMTLSSourceReference(req.CertSource); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid cert_source: "+err.Error())
+		return
+	}
+	if err := scanner.ValidateMTLSSourceReference(req.KeySource); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid key_source: "+err.Error())
 		return
 	}
 
@@ -137,11 +141,11 @@ func (s *Server) handleCreateMTLSProfile(w http.ResponseWriter, r *http.Request)
 		var err error
 		_, subjectCN, issuerCN, notAfter, err = scanner.LoadMTLSClientCert(req.CertSource, req.KeySource)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "mTLS keypair validation failed: "+err.Error())
+			s.logger.Warn("mTLS profile verification failed", "profile", req.Name, "err", err)
+			writeError(w, http.StatusBadRequest, "mTLS keypair validation failed; verify files exist inside configured allowed directory and form a valid PEM keypair")
 			return
 		}
 	} else {
-		// Best-effort metadata read if accessible on API host.
 		if _, cn, iss, na, err := scanner.LoadMTLSClientCert(req.CertSource, req.KeySource); err == nil {
 			subjectCN, issuerCN, notAfter = cn, iss, na
 		}
@@ -176,16 +180,10 @@ func (s *Server) handleDeleteMTLSProfile(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusNotFound, "mTLS profile not found")
 		return
 	} else if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "delete mTLS profile", err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-func isValidSourceRef(s string) bool {
-	s = strings.TrimSpace(s)
-	return (strings.HasPrefix(s, "file:") && len(s) > 5) ||
-		(strings.HasPrefix(s, "env:") && len(s) > 4)
 }
 
 // ---------------------------------------------------------------------------
@@ -218,6 +216,14 @@ func (s *Server) handleCIDRDiscovery(w http.ResponseWriter, r *http.Request) {
 	dialTimeout := 1500 * time.Millisecond
 	if req.TimeoutMS >= 200 && req.TimeoutMS <= 5000 {
 		dialTimeout = time.Duration(req.TimeoutMS) * time.Millisecond
+	}
+
+	select {
+	case s.cidrSweepSem <- struct{}{}:
+		defer func() { <-s.cidrSweepSem }()
+	default:
+		writeError(w, http.StatusTooManyRequests, "too many concurrent CIDR discovery sweeps in progress")
+		return
 	}
 
 	sweepCtx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
@@ -334,9 +340,18 @@ func (s *Server) handleBulkImportTargets(w http.ResponseWriter, r *http.Request)
 	var skipped []string
 
 	for _, item := range req.Targets {
-		host := sanitizeHostname(item.Hostname)
-		if host == "" {
+		host, err := validateHostnameOrIP(item.Hostname)
+		if err != nil {
+			skipped = append(skipped, fmt.Sprintf("%q (%v)", item.Hostname, err))
 			continue
+		}
+		var sni string
+		if strings.TrimSpace(item.SNI) != "" {
+			sni, err = validateHostnameOrIP(item.SNI)
+			if err != nil {
+				skipped = append(skipped, fmt.Sprintf("%s (invalid SNI: %v)", host, err))
+				continue
+			}
 		}
 		proto := item.Protocol
 		if proto == "" {
@@ -378,7 +393,7 @@ func (s *Server) handleBulkImportTargets(w http.ResponseWriter, r *http.Request)
 		created, err := s.repo.CreateTarget(r.Context(), domain.Target{
 			Hostname:            host,
 			Port:                port,
-			SNI:                 sanitizeHostname(item.SNI),
+			SNI:                 sni,
 			Exposure:            exp,
 			Protocol:            proto,
 			CABundleID:          req.DefaultCABundleID,
@@ -420,7 +435,7 @@ func (s *Server) handleBulkImportTargets(w http.ResponseWriter, r *http.Request)
 func (s *Server) handleBlastRadius(w http.ResponseWriter, r *http.Request) {
 	report, err := s.repo.GetBlastRadiusReport(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "blast radius report", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, report)

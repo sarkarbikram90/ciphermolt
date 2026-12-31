@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,19 +26,72 @@ import (
 	"github.com/sarkarbikram90/keypath-discovery/internal/telemetry"
 )
 
-// Server wires HTTP routes, RBAC auth, SSRF guardrails, SSE real-time events, and Prometheus metrics.
-type Server struct {
-	repo        store.Repository
-	engine      *scanner.Engine
-	ctMonitor   *scanner.CTMonitor
-	auth        *security.Authenticator
-	corsOrigins map[string]struct{}
-	rateLimit   int
-	logger      *slog.Logger
-	router      *chi.Mux
+var (
+	rfc1123LabelRegex = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+	safeFileCharRegex = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+)
+
+// ServerOption customizes optional Server security and concurrency controls.
+type ServerOption func(*Server)
+
+// WithTrustedProxies configures CIDRs allowed to supply X-Forwarded-For / X-Real-IP headers.
+func WithTrustedProxies(cidrs []string) ServerOption {
+	return func(s *Server) {
+		for _, raw := range cidrs {
+			raw = strings.TrimSpace(raw)
+			if raw == "" {
+				continue
+			}
+			if !strings.Contains(raw, "/") {
+				if ip := net.ParseIP(raw); ip != nil {
+					if ip.To4() != nil {
+						raw += "/32"
+					} else {
+						raw += "/128"
+					}
+				}
+			}
+			if _, ipNet, err := net.ParseCIDR(raw); err == nil {
+				s.trustedProxies = append(s.trustedProxies, ipNet)
+			}
+		}
+	}
 }
 
-// NewServer constructs a production HTTP handler with optional RBAC authentication.
+// WithMaxSyncScans bounds concurrent synchronous scan requests handled inline by the API.
+func WithMaxSyncScans(limit int) ServerOption {
+	return func(s *Server) {
+		if limit > 0 {
+			s.syncScanSem = make(chan struct{}, limit)
+		}
+	}
+}
+
+// WithAuthenticator configures API key or JWT RBAC authentication.
+func WithAuthenticator(auth *security.Authenticator) ServerOption {
+	return func(s *Server) {
+		if auth != nil {
+			s.auth = auth
+		}
+	}
+}
+
+// Server wires HTTP routes, RBAC auth, SSRF guardrails, SSE real-time events, and Prometheus metrics.
+type Server struct {
+	repo           store.Repository
+	engine         *scanner.Engine
+	ctMonitor      *scanner.CTMonitor
+	auth           *security.Authenticator
+	corsOrigins    map[string]struct{}
+	trustedProxies []*net.IPNet
+	rateLimit      int
+	syncScanSem    chan struct{}
+	cidrSweepSem   chan struct{}
+	logger         *slog.Logger
+	router         *chi.Mux
+}
+
+// NewServer constructs a hardened production HTTP handler.
 func NewServer(
 	repo store.Repository,
 	engine *scanner.Engine,
@@ -45,7 +99,7 @@ func NewServer(
 	corsOrigins []string,
 	rateLimitPerMin int,
 	logger *slog.Logger,
-	auth ...*security.Authenticator,
+	opts ...ServerOption,
 ) *Server {
 	if logger == nil {
 		logger = slog.Default()
@@ -58,21 +112,22 @@ func NewServer(
 		originSet[o] = struct{}{}
 	}
 
-	var authenticator *security.Authenticator
-	if len(auth) > 0 && auth[0] != nil {
-		authenticator = auth[0]
-	} else {
-		authenticator, _ = security.NewAuthenticator(security.AuthConfig{Mode: "none"}, logger)
-	}
-
+	defaultAuth, _ := security.NewAuthenticator(security.AuthConfig{Mode: "none"}, logger)
 	s := &Server{
-		repo:        repo,
-		engine:      engine,
-		ctMonitor:   ctMonitor,
-		auth:        authenticator,
-		corsOrigins: originSet,
-		rateLimit:   rateLimitPerMin,
-		logger:      logger,
+		repo:         repo,
+		engine:       engine,
+		ctMonitor:    ctMonitor,
+		auth:         defaultAuth,
+		corsOrigins:  originSet,
+		rateLimit:    rateLimitPerMin,
+		syncScanSem:  make(chan struct{}, 16),
+		cidrSweepSem: make(chan struct{}, 4),
+		logger:       logger,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
 	}
 	s.router = s.buildRouter()
 	return s
@@ -85,18 +140,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) buildRouter() *chi.Mux {
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
 	r.Use(s.securityHeadersMiddleware)
 	r.Use(s.corsMiddleware)
 	r.Use(s.loggingAndMetricsMiddleware)
-	r.Use(newIPRateLimiter(s.rateLimit))
+	r.Use(s.newBoundedIPRateLimiter(s.rateLimit, 10000))
 	r.Use(s.auth.AuthenticateMiddleware)
 
-	// Operational endpoints
+	// Operational endpoints (Prometheus /metrics on public port gated to Admin; dedicated internal listener serves /metrics unauthenticated inside cluster)
 	r.Get("/healthz", s.handleHealth)
 	r.Get("/readyz", s.handleReady)
-	r.Handle("/metrics", promhttp.Handler())
+	r.With(s.auth.RequireRole(security.RoleAdmin)).Handle("/metrics", promhttp.Handler())
 
 	// Versioned REST + SSE API with RBAC enforcement
 	r.Route("/api/v1", func(api chi.Router) {
@@ -104,7 +158,6 @@ func (s *Server) buildRouter() *chi.Mux {
 		requireOperator := s.auth.RequireRole(security.RoleOperator)
 		requireAdmin := s.auth.RequireRole(security.RoleAdmin)
 
-		// Read-only views (Viewer+)
 		api.With(requireViewer).Get("/dashboard", s.handleDashboard)
 		api.With(requireViewer).Get("/security/policy", s.handleSecurityPolicy)
 		api.With(requireViewer).Get("/analytics/blast-radius", s.handleBlastRadius)
@@ -126,7 +179,6 @@ func (s *Server) buildRouter() *chi.Mux {
 
 		api.With(requireOperator).Post("/discovery/cidr", s.handleCIDRDiscovery)
 
-		// Enterprise Private PKI CA Bundles & Zero-Secret mTLS Profiles
 		api.With(requireViewer).Get("/ca-bundles", s.handleListCABundles)
 		api.With(requireAdmin).Post("/ca-bundles", s.handleCreateCABundle)
 		api.With(requireAdmin).Delete("/ca-bundles/{id}", s.handleDeleteCABundle)
@@ -162,7 +214,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	if err := s.repo.Ping(r.Context()); err != nil {
-		writeError(w, http.StatusServiceUnavailable, "database not ready: "+err.Error())
+		s.logger.Error("readiness check failed", "err", err)
+		writeError(w, http.StatusServiceUnavailable, "database unavailable")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
@@ -171,7 +224,7 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	ov, err := s.repo.GetDashboardOverview(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "dashboard overview", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, ov)
@@ -207,7 +260,7 @@ type createTargetReq struct {
 func (s *Server) handleListTargets(w http.ResponseWriter, r *http.Request) {
 	targets, err := s.repo.ListTargets(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "list targets", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"targets": targets})
@@ -216,13 +269,21 @@ func (s *Server) handleListTargets(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCreateTarget(w http.ResponseWriter, r *http.Request) {
 	var req createTargetReq
 	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
-	host := sanitizeHostname(req.Hostname)
-	if host == "" {
-		writeError(w, http.StatusBadRequest, "hostname is required")
+	host, err := validateHostnameOrIP(req.Hostname)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid hostname: "+err.Error())
 		return
+	}
+	var sni string
+	if strings.TrimSpace(req.SNI) != "" {
+		sni, err = validateHostnameOrIP(req.SNI)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid sni: "+err.Error())
+			return
+		}
 	}
 
 	proto := req.Protocol
@@ -271,7 +332,7 @@ func (s *Server) handleCreateTarget(w http.ResponseWriter, r *http.Request) {
 	t := domain.Target{
 		Hostname:            host,
 		Port:                port,
-		SNI:                 sanitizeHostname(req.SNI),
+		SNI:                 sni,
 		Exposure:            exposure,
 		Protocol:            proto,
 		CABundleID:          req.CABundleID,
@@ -293,12 +354,18 @@ func (s *Server) handleCreateTarget(w http.ResponseWriter, r *http.Request) {
 
 	created, err := s.repo.CreateTarget(r.Context(), t)
 	if err != nil {
-		writeError(w, http.StatusConflict, err.Error())
+		writeError(w, http.StatusConflict, "target already exists or violates constraints")
 		return
 	}
 
 	var immediateRun *domain.ScanRun
 	if req.SyncScan {
+		if !s.acquireSyncScanSlot(w) {
+			writeJSON(w, http.StatusCreated, map[string]any{"target": created})
+			return
+		}
+		defer s.releaseSyncScanSlot()
+
 		pctx := s.resolveProbeContext(r.Context(), created)
 		immediateRun = s.engine.ScanTargetWithContext(r.Context(), created, "api_create_sync", nil, pctx)
 		_ = s.repo.SaveScanRun(r.Context(), immediateRun)
@@ -325,7 +392,7 @@ func (s *Server) handleGetTarget(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "get target", err)
 		return
 	}
 	latestRun, _ := s.repo.GetLatestScanRun(r.Context(), id)
@@ -347,7 +414,7 @@ func (s *Server) handleUpdateTarget(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "fetch target for update", err)
 		return
 	}
 
@@ -370,7 +437,7 @@ func (s *Server) handleUpdateTarget(w http.ResponseWriter, r *http.Request) {
 		Enabled             *bool               `json:"enabled"`
 	}
 	if err := decodeJSON(r, &patch); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
 	if patch.Exposure != nil {
@@ -424,7 +491,7 @@ func (s *Server) handleUpdateTarget(w http.ResponseWriter, r *http.Request) {
 
 	updated, err := s.repo.UpdateTarget(r.Context(), existing)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "update target", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
@@ -440,7 +507,7 @@ func (s *Server) handleDeleteTarget(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "target not found")
 		return
 	} else if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "delete target", err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -458,16 +525,21 @@ func (s *Server) handleTriggerTargetScan(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "load target for scan", err)
 		return
 	}
 
 	if r.URL.Query().Get("sync") == "true" {
+		if !s.acquireSyncScanSlot(w) {
+			return
+		}
+		defer s.releaseSyncScanSlot()
+
 		prev, _ := s.repo.GetLatestScanRun(r.Context(), id)
 		pctx := s.resolveProbeContext(r.Context(), target)
 		run := s.engine.ScanTargetWithContext(r.Context(), target, "manual_sync", prev, pctx)
 		if err := s.repo.SaveScanRun(r.Context(), run); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			s.writeInternalError(w, r, "save scan run", err)
 			return
 		}
 		writeJSON(w, http.StatusOK, run)
@@ -476,7 +548,7 @@ func (s *Server) handleTriggerTargetScan(w http.ResponseWriter, r *http.Request)
 
 	job, err := s.repo.EnqueueJob(r.Context(), id, domain.JobTypeEndpointScan, 10)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "enqueue scan job", err)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, job)
@@ -494,7 +566,7 @@ func (s *Server) handleTriggerCTSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "load target for CT sync", err)
 		return
 	}
 	if target.Exposure == domain.ExposureInternal {
@@ -505,12 +577,13 @@ func (s *Server) handleTriggerCTSync(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("sync") == "true" {
 		entries, err := s.ctMonitor.QueryDomain(r.Context(), target, 100)
 		if err != nil {
-			writeError(w, http.StatusBadGateway, err.Error())
+			s.logger.Warn("CT monitor upstream query failed", "target", target.Hostname, "err", err)
+			writeError(w, http.StatusBadGateway, "upstream CT aggregator unavailable")
 			return
 		}
 		inserted, err := s.repo.UpsertCTLogEntries(r.Context(), target.ID, entries)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			s.writeInternalError(w, r, "save CT log entries", err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -523,7 +596,7 @@ func (s *Server) handleTriggerCTSync(w http.ResponseWriter, r *http.Request) {
 
 	job, err := s.repo.EnqueueJob(r.Context(), id, domain.JobTypeCTSync, 5)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "enqueue CT sync job", err)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, job)
@@ -538,7 +611,7 @@ func (s *Server) handleListTargetScans(w http.ResponseWriter, r *http.Request) {
 	limit := parseIntQuery(r, "limit", 25)
 	runs, err := s.repo.ListScanRuns(r.Context(), id, limit)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "list target scans", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"scans": runs})
@@ -554,7 +627,7 @@ func (s *Server) handleListTargetCT(w http.ResponseWriter, r *http.Request) {
 	limit := parseIntQuery(r, "limit", 100)
 	entries, err := s.repo.ListCTLogEntries(r.Context(), id, unexpectedOnly, limit)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "list CT entries", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
@@ -584,15 +657,29 @@ func (s *Server) handleInstantScan(w http.ResponseWriter, r *http.Request) {
 		ExpectedIssuers []string           `json:"expected_issuers"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
 
-	host := sanitizeHostname(req.Hostname)
-	if host == "" {
-		writeError(w, http.StatusBadRequest, "hostname is required")
+	host, err := validateHostnameOrIP(req.Hostname)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid hostname: "+err.Error())
 		return
 	}
+	var sni string
+	if strings.TrimSpace(req.SNI) != "" {
+		sni, err = validateHostnameOrIP(req.SNI)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid sni: "+err.Error())
+			return
+		}
+	}
+
+	if !s.acquireSyncScanSlot(w) {
+		return
+	}
+	defer s.releaseSyncScanSlot()
+
 	proto := req.Protocol
 	if proto == "" {
 		proto = domain.ProtocolTLS
@@ -601,11 +688,14 @@ func (s *Server) handleInstantScan(w http.ResponseWriter, r *http.Request) {
 	if port <= 0 {
 		port = defaultPort(proto)
 	}
+	if port > 65535 {
+		writeError(w, http.StatusBadRequest, "port must be between 1 and 65535")
+		return
+	}
 	exposure := req.Exposure
 	if exposure == "" {
 		exposure = domain.ExposurePublic
 	}
-	sni := sanitizeHostname(req.SNI)
 
 	enableTCP := true
 	if req.EnableTCP != nil {
@@ -664,7 +754,7 @@ func (s *Server) handleInstantScan(w http.ResponseWriter, r *http.Request) {
 			Enabled:             true,
 		})
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			s.writeInternalError(w, r, "save target for instant scan", err)
 			return
 		}
 		target = created
@@ -713,7 +803,7 @@ func (s *Server) handleGetScanRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "get scan run", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, run)
@@ -734,7 +824,7 @@ func (s *Server) handleListCertificates(w http.ResponseWriter, r *http.Request) 
 	}
 	certs, err := s.repo.ListCertificates(r.Context(), filter)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "list certificates", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"certificates": certs})
@@ -748,7 +838,7 @@ func (s *Server) handleGetCertificate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "get certificate", err)
 		return
 	}
 	relatedBySPKI, _ := s.repo.ListCertificatesBySPKI(r.Context(), cert.SPKISHA256)
@@ -777,7 +867,7 @@ func (s *Server) handleListDrift(w http.ResponseWriter, r *http.Request) {
 	limit := parseIntQuery(r, "limit", 100)
 	events, err := s.repo.ListDriftEvents(r.Context(), targetID, unacked, limit)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "list drift events", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"events": events})
@@ -793,7 +883,7 @@ func (s *Server) handleAckDrift(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "drift event not found")
 		return
 	} else if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "acknowledge drift event", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "acknowledged"})
@@ -815,13 +905,13 @@ func (s *Server) handleGetTargetCBOM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "export target CBOM", err)
 		return
 	}
 
 	doc := cbom.GenerateFromScanRuns(run.Hostname, []*domain.ScanRun{run})
 	if r.URL.Query().Get("download") == "true" {
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.cbom.json"`, run.Hostname))
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.cbom.json"`, safeFilename(run.Hostname)))
 	}
 	writeJSON(w, http.StatusOK, doc)
 }
@@ -829,7 +919,7 @@ func (s *Server) handleGetTargetCBOM(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleExportPortfolioCBOM(w http.ResponseWriter, r *http.Request) {
 	runs, err := s.repo.ListAllLatestScanRuns(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "export portfolio CBOM", err)
 		return
 	}
 	doc := cbom.GenerateFromScanRuns("keypath-enterprise-portfolio", runs)
@@ -852,7 +942,7 @@ func (s *Server) handleEventStream(w http.ResponseWriter, r *http.Request) {
 
 	ch, err := s.repo.SubscribeEvents(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "subscribe events", err)
 		return
 	}
 
@@ -885,14 +975,35 @@ func (s *Server) handleEventStream(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---------------------------------------------------------------------------
-// Middleware & Helpers
+// Middleware, Concurrency Guardrails & Input Validation Helpers
 // ---------------------------------------------------------------------------
+
+func (s *Server) acquireSyncScanSlot(w http.ResponseWriter) bool {
+	select {
+	case s.syncScanSem <- struct{}{}:
+		return true
+	default:
+		writeError(w, http.StatusTooManyRequests, "too many concurrent synchronous scans; retry or use async queue")
+		return false
+	}
+}
+
+func (s *Server) releaseSyncScanSlot() {
+	<-s.syncScanSem
+}
+
+func (s *Server) writeInternalError(w http.ResponseWriter, r *http.Request, op string, err error) {
+	reqID := middleware.GetReqID(r.Context())
+	s.logger.Error("internal API error", "op", op, "request_id", reqID, "err", err)
+	writeError(w, http.StatusInternalServerError, "internal server error")
+}
 
 func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -956,13 +1067,51 @@ func (s *Server) loggingAndMetricsMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func newIPRateLimiter(perMin int) func(http.Handler) http.Handler {
+// extractClientIP only honors X-Forwarded-For / X-Real-IP when RemoteAddr belongs to TrustedProxies,
+// preventing header-spoofing bypasses of the IP rate limiter.
+func (s *Server) extractClientIP(r *http.Request) string {
+	remoteHost, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		remoteHost = r.RemoteAddr
+	}
+	remoteIP := net.ParseIP(remoteHost)
+
+	trusted := false
+	if remoteIP != nil {
+		for _, proxyNet := range s.trustedProxies {
+			if proxyNet.Contains(remoteIP) {
+				trusted = true
+				break
+			}
+		}
+	}
+
+	if trusted {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			parts := strings.Split(xff, ",")
+			if candidate := net.ParseIP(strings.TrimSpace(parts[0])); candidate != nil {
+				return candidate.String()
+			}
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			if candidate := net.ParseIP(xri); candidate != nil {
+				return candidate.String()
+			}
+		}
+	}
+
+	return remoteHost
+}
+
+// newBoundedIPRateLimiter prevents both rate-limit abuse and unbounded memory growth via expired-entry eviction.
+func (s *Server) newBoundedIPRateLimiter(perMin int, maxEntries int) func(http.Handler) http.Handler {
 	type bucket struct {
 		count   int
 		resetAt time.Time
 	}
 	var mu sync.Mutex
 	buckets := make(map[string]*bucket)
+	lastSweep := time.Now()
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -970,12 +1119,29 @@ func newIPRateLimiter(perMin int) func(http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
-			host, _, err := net.SplitHostPort(r.RemoteAddr)
-			if err != nil {
-				host = r.RemoteAddr
-			}
+			host := s.extractClientIP(r)
 			now := time.Now()
+
 			mu.Lock()
+			// Periodically evict expired entries or aggressively prune if map exceeds cap.
+			if now.Sub(lastSweep) >= time.Minute || len(buckets) >= maxEntries {
+				for k, v := range buckets {
+					if now.After(v.resetAt) {
+						delete(buckets, k)
+					}
+				}
+				lastSweep = now
+				// Hard cap safeguard against flood of unique IPs within a single minute.
+				if len(buckets) >= maxEntries {
+					for k := range buckets {
+						delete(buckets, k)
+						if len(buckets) < maxEntries/2 {
+							break
+						}
+					}
+				}
+			}
+
 			b, ok := buckets[host]
 			if !ok || now.After(b.resetAt) {
 				b = &bucket{count: 0, resetAt: now.Add(time.Minute)}
@@ -1023,7 +1189,9 @@ func parseIntQuery(r *http.Request, key string, fallback int) int {
 	return v
 }
 
-func sanitizeHostname(raw string) string {
+// validateHostnameOrIP enforces strict RFC 1123 DNS hostname or IPv4/IPv6 syntax,
+// rejecting quotes, control characters, whitespace, and header-injection payloads.
+func validateHostnameOrIP(raw string) (string, error) {
 	h := strings.TrimSpace(strings.ToLower(raw))
 	h = strings.TrimPrefix(h, "https://")
 	h = strings.TrimPrefix(h, "http://")
@@ -1033,7 +1201,39 @@ func sanitizeHostname(raw string) string {
 	if host, _, err := net.SplitHostPort(h); err == nil {
 		h = host
 	}
-	return strings.TrimSuffix(h, ".")
+	h = strings.Trim(h, "[]")
+	h = strings.TrimSuffix(h, ".")
+
+	if h == "" {
+		return "", errors.New("hostname is required")
+	}
+	if len(h) > 253 {
+		return "", errors.New("hostname exceeds 253 characters")
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.String(), nil
+	}
+
+	labels := strings.Split(h, ".")
+	for _, lbl := range labels {
+		if !rfc1123LabelRegex.MatchString(lbl) {
+			return "", fmt.Errorf("invalid DNS label %q", lbl)
+		}
+	}
+	return h, nil
+}
+
+// safeFilename ensures Content-Disposition attachment filenames contain only safe characters.
+func safeFilename(name string) string {
+	clean := safeFileCharRegex.ReplaceAllString(name, "_")
+	clean = strings.Trim(clean, "._-")
+	if clean == "" {
+		return "target"
+	}
+	if len(clean) > 100 {
+		clean = clean[:100]
+	}
+	return clean
 }
 
 // StartHTTPServer runs http.Server with graceful shutdown on context cancellation.

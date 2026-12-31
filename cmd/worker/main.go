@@ -23,6 +23,11 @@ func main() {
 	cfg := config.Load()
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
+	scanner.ConfigureMTLSPolicy(scanner.MTLSLoaderPolicy{
+		AllowedDir: cfg.MTLSAllowedDir,
+		EnvPrefix:  scanner.DefaultMTLSEnvPrefix,
+	})
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 

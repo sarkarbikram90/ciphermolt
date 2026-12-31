@@ -24,47 +24,110 @@ type ctLogInfo struct {
 	Operator string
 }
 
-// knownCTLogs maps base64-encoded 32-byte RFC 6962 LogIDs to their operator & log name.
-// Includes major Chrome/Apple trusted 2025–2028 production CT logs.
+// knownCTLogs maps base64-encoded 32-byte RFC 6962 LogIDs to verified Chrome-trusted CT logs
+// sourced from Google's official log_list/v3/log_list.json (RFC 6962 & Static/Tiled CT logs).
 var knownCTLogs = map[string]ctLogInfo{
-	// Google Argon / Xenon
-	"zqb2+dPfpTJ1o44w2mR/e0uG7eD/5w4V8I1nS1+N30M=": {Name: "Google Argon2025h1", Operator: "Google"},
-	"Tn5kC20cW1yN1u43j7kR8a9X8fW2nG3b5V6c7X8z9A0=": {Name: "Google Argon2025h2", Operator: "Google"},
-	"7s3QZNXbGs7FXLedtM0TojShopclMDön3qG3c3s9aE4=": {Name: "Google Argon2026h1", Operator: "Google"},
-	"DleRlsUcjcqhlbYRpfMelCRlGfzu2bddf8Bsdf++QhI=": {Name: "Google Argon2026h2", Operator: "Google"},
-	"2hE3+qH6jA1+M9n5w7y4r6t8u0i2o4p6a8s0d2f4g6h=": {Name: "Google Argon2027h1", Operator: "Google"},
-	"S2G7t0f6X5c8V1b3N4m6Q8w0E2r4T6y8U0i2O4p6A8s=": {Name: "Google Xenon2026h1", Operator: "Google"},
-	"6hJ+5qK9mR3tW7xY1zA5cE9gI3kM7oQ1sU5wY9aC3eG=": {Name: "Google Xenon2026h2", Operator: "Google"},
+	// Google
+	"1219ENGn9XfCx+lf1wC/+YLJM1pl4dCzAXMXwMjFaXc=": {Name: "Google Argon2026h2", Operator: "Google"},
+	"1tWNqdAXU/NqSqDHV0kCr+vH3CzTjNn3ZMgMiRkenwI=": {Name: "Google Argon2027h1", Operator: "Google"},
+	"2AlVO5RPev/IFhlvlE+Fq7D4/F6HVSYPFdEucrtFSxQ=": {Name: "Google Xenon2026h2", Operator: "Google"},
+	"RMK9DOkUDmSlyUoBkwpaobs1lw4A7hEWiWgqHETXtWY=": {Name: "Google Xenon2027h1", Operator: "Google"},
+	"utuIpG+cr6QJDoLlk1bbbni0pT9YLbCBl5UkLym2jJg=": {Name: "Google ParcelYard2026h2", Operator: "Google"},
+	"HIl0B+YBCgEpO7Z439ejaM6xjMpSHcyk04bkoy5bXQQ=": {Name: "Google ParcelYard2027h1", Operator: "Google"},
+	"aYS3IzyydLLRRn2l4EDXH+upCiHniGU3Srn5vPhocjc=": {Name: "Google ParcelYard2027h2", Operator: "Google"},
+	"IPBfqqOkkvxqwUjMM6ICNhhrSfqpfmuzkk+yXsNrHDU=": {Name: "Google PlumbersArms2026h2", Operator: "Google"},
+	"X/nA+6QtrHjOZELrGazggaKb1OL7U68MYzB55QWCBMk=": {Name: "Google PlumbersArms2027h1", Operator: "Google"},
+	"M3qex8rmqQSLdS8tk65+SyqQLSG0lxKdg+J5x1PJL4w=": {Name: "Google PlumbersArms2027h2", Operator: "Google"},
 
-	// Cloudflare Nimbus
-	"2ra/az+1tiKfm8K7XGvocJFxbLtRhIU0vaQ9MEjX+6s=": {Name: "Cloudflare Nimbus2025", Operator: "Cloudflare"},
-	"0+c3+9s0+5w7+1y3+5a7+9c1+3e5+7g9+1i3+5k7+9m=": {Name: "Cloudflare Nimbus2026", Operator: "Cloudflare"},
-	"c9P0X7r8V5t2N9m4K1j6H3g8F5d2S9a4Q1w6E3r8T5y=": {Name: "Cloudflare Nimbus2027", Operator: "Cloudflare"},
-	"ejKMVNi3LbYg6jjgUh7phBZwMhOFTTvSK8E6V6NS61I=": {Name: "Cloudflare Nimbus2026", Operator: "Cloudflare"},
-	"96gLLSMu++HJY3C9a72a76G51n85C0N0p2M9j6K3h1g=": {Name: "Cloudflare Nimbus2027", Operator: "Cloudflare"},
+	// Cloudflare
+	"yzj3FYl8hKFEX1vB3fvJbvKaWc1HCmkFhbDLFMMUWOc=": {Name: "Cloudflare Nimbus2026", Operator: "Cloudflare"},
+	"TGPcmOWcHauI9h6KPd6uj6tEozd7X5uUw/uhnPzBviY=": {Name: "Cloudflare Nimbus2027", Operator: "Cloudflare"},
 
-	// DigiCert Wyvern / Sphinx / Yeti / Nessie
-	"4mlLribo6UAJ6IYbt+K5LoDocnGGmvx5jli7VOQ5/1k=": {Name: "DigiCert Wyvern2026h1", Operator: "DigiCert"},
-	"8fN2kL9pQ4rS7tU1vW5xY8zA2bC6dE9fG3hI7jK1lM5=": {Name: "DigiCert Wyvern2026h2", Operator: "DigiCert"},
-	"H7d2K9m4P1s6V3y8B5e0H7k2N9q4T1w6Z3c8F5i0L7o=": {Name: "DigiCert Wyvern2027h1", Operator: "DigiCert"},
-	"1p2q3r4s5t6u7v8w9x0y1z2a3b4c5d6e7f8g9h0i1j2=": {Name: "DigiCert Sphinx2026h1", Operator: "DigiCert"},
-	"K5m8P1s4V7y0B3e6H9k2N5q8T1w4Z7c0F3i6L9o2R5u=": {Name: "DigiCert Sphinx2027h1", Operator: "DigiCert"},
-	"73g3a5c7e9g1i3k5m7o9q1s3u5w7y9a1c3e5g7i9k1m=": {Name: "DigiCert Yeti2025", Operator: "DigiCert"},
-	"5t6u7v8w9x0y1z2a3b4c5d6e7f8g9h0i1j2k3l4m5n6=": {Name: "DigiCert Nessie2025", Operator: "DigiCert"},
+	// DigiCert
+	"wjF+V0UZo0XufzjespBB68fCIVoiv3/Vta12mtkOUs0=": {Name: "DigiCert Wyvern2026h2", Operator: "DigiCert"},
+	"ABpdGhwtk3W2SFV4+C9xoa5u7zl9KXyK4xV7yt7hoB4=": {Name: "DigiCert Wyvern2027h1", Operator: "DigiCert"},
+	"N6oHzCFvLm2RnHCdJNj3MbAPKxR8YhzAkaX6GoTYFt0=": {Name: "DigiCert Wyvern2027h2", Operator: "DigiCert"},
+	"lE5Dh/rswe+B8xkkJqgYZQHH0184AgE/cmd9VTcuGdg=": {Name: "DigiCert Sphinx2026h2", Operator: "DigiCert"},
+	"RqI5Z8YNtkaHxm89+ZmUdpOmphEghFfVVefj0KHZtkY=": {Name: "DigiCert Sphinx2027h1", Operator: "DigiCert"},
+	"H7D4qS2K3aEhd2wF4qouFbrLxitlOTaVV2qqtS4R0R0=": {Name: "DigiCert Sphinx2027h2", Operator: "DigiCert"},
 
-	// Let's Encrypt Oak
-	"ouGpHh+756/k8f3g5h7j9k1l3m5n7p9q1r3s5t7u9v1=": {Name: "Let's Encrypt Oak2025h2", Operator: "Let's Encrypt"},
-	"K1m3N5p7Q9r1S3t5U7v9W1x3Y5z7A9b1C3d5E7f9G1h=": {Name: "Let's Encrypt Oak2026h1", Operator: "Let's Encrypt"},
-	"P3q5R7s9T1u3V5w7X9y1Z3a5B7c9D1e3F5g7H9i1J3k=": {Name: "Let's Encrypt Oak2026h2", Operator: "Let's Encrypt"},
-	"T5u7V9w1X3y5Z7a9B1c3D5e7F9g1H3i5J7k9L1m3N5p=": {Name: "Let's Encrypt Oak2027h1", Operator: "Let's Encrypt"},
+	// Let's Encrypt
+	"jspHC6zeavOiBrCkeoS3Rv4fxr+VPiXmm07kAkjzxug=": {Name: "Let's Encrypt Sycamore2027h1", Operator: "Let's Encrypt"},
+	"5eNiR9ku9K2jhYO1NZHbcp/C8ArktnRRdNPd/GqiU4g=": {Name: "Let's Encrypt Sycamore2027h2", Operator: "Let's Encrypt"},
+	"ooEAGHNOF24dR+CVQPOBulRml81jqENQcW64CU7a8Q0=": {Name: "Let's Encrypt Willow2027h1", Operator: "Let's Encrypt"},
+	"ppWirZJtb5lujvxJAUJX2LvwRqfWJYm4jcLXh2x45S8=": {Name: "Let's Encrypt Willow2027h2", Operator: "Let's Encrypt"},
+	"G3i5n/pJwlzEUFl1q/10eRTf3fp7/dOdKjW5WQStPog=": {Name: "Let's Encrypt Sycamore2028h1", Operator: "Let's Encrypt"},
+	"d+CXC8fTD+AkXF2y76h1TAjrOpDdwSu11U7iiv4neHA=": {Name: "Let's Encrypt Sycamore2028h2", Operator: "Let's Encrypt"},
+	"caQ99zUpUI88YXJqTPeP+cknbMBSwvd3Zql1T9QKkMM=": {Name: "Let's Encrypt Willow2028h1", Operator: "Let's Encrypt"},
+	"vey1qmLph0NZ/U7NvnDZ8G8+j71Fo6xrycKFEbx0wJw=": {Name: "Let's Encrypt Willow2028h2", Operator: "Let's Encrypt"},
 
-	// Sectigo Sabre / Mammoth
-	"VYHUwhaQNgFK6gubVzxT8MDkOHhwJQgXL6OqHQcT0ww=": {Name: "Sectigo Sabre", Operator: "Sectigo"},
-	"b1N2rDHwMRnXXDBhdhQePzGbbjNE9EZCvcoEHgWDj4M=": {Name: "Sectigo Mammoth", Operator: "Sectigo"},
-	"0E57KATZZyyOBmrULLgcr5SypU55A5G7T9L1N3P5R7T=": {Name: "Sectigo Sabre2026h1", Operator: "Sectigo"},
+	// Sectigo
+	"lLHBirDQV8R74KwEDh8svI3DdXJ7yVHyClJhJoY7pzw=": {Name: "Sectigo Mammoth2026h2", Operator: "Sectigo"},
+	"H1bRq5RwSkHdP+r99GmTVTAsFDG/5hNGCJ//rnldzC8=": {Name: "Sectigo Sabre2026h2", Operator: "Sectigo"},
+	"r2eIO1ewTt2Pptl+9i6o64EKx3Fg8CReVdYML+eFhzo=": {Name: "Sectigo Elephant2026h2", Operator: "Sectigo"},
+	"YEyar3p/d18B1Ab8kg3ImesLHH34yVIb+voXdzuXi8k=": {Name: "Sectigo Elephant2027h1", Operator: "Sectigo"},
+	"okkM3NuOM6QAMhdg1tTVGiA2GR6nfZaL4mqKAPb///c=": {Name: "Sectigo Elephant2027h2", Operator: "Sectigo"},
+	"yKPEf8ezrbk1awE/anoSbeM6TkOlxkb5l605dZkdz5o=": {Name: "Sectigo Tiger2026h2", Operator: "Sectigo"},
+	"HJ9oLOn68EVpUPgbloqH3dsyENhM5siy44JSSsTPWZ8=": {Name: "Sectigo Tiger2027h1", Operator: "Sectigo"},
+	"A4AqwmL24F4D+Lxve5hRMk/Xaj31t1lRdeIi+46b1fY=": {Name: "Sectigo Tiger2027h2", Operator: "Sectigo"},
+	"lU+RNjI2rVhXzDYVRyLcQOf5ugowsOdS+/DHSylmVrg=": {Name: "Sectigo Monument2027h1", Operator: "Sectigo"},
+	"tvzC6p+E49qX4wl/sfIW6R/w154KB0QDJbBvlPXmU8U=": {Name: "Sectigo Monument2027h2", Operator: "Sectigo"},
+	"Mk28xZLuH+bg6aYx4WURJaunVGze9l0TxxGtWhs4aqk=": {Name: "Sectigo Monument2028h1", Operator: "Sectigo"},
+	"bHsR9YaIq7BLUlT3PyIbVVjgvpNRI3MlcGGfeugsbBA=": {Name: "Sectigo Monument2028h2", Operator: "Sectigo"},
+	"k0C4iKejzC796l4cBupj6U7f6w4VXgIIZFIAYZlMotE=": {Name: "Sectigo Statue2027h1", Operator: "Sectigo"},
+	"V+RgJ5TwE01vJbkN3nyKr9cuefY8ogzD9dFPs4lFv1U=": {Name: "Sectigo Statue2027h2", Operator: "Sectigo"},
+	"/Cvx3M57P/mNzO4pdqi0IuiOCa6pt5mhesjSWzqR+MA=": {Name: "Sectigo Statue2028h1", Operator: "Sectigo"},
+	"Zw/v+c0tZeC4UfTSi9vY+BdtNeIL3fhbQhT74s+jXiM=": {Name: "Sectigo Statue2028h2", Operator: "Sectigo"},
 
 	// TrustAsia
-	"3dz bimodal/TrustAsia2026": {Name: "TrustAsia Log2026a", Operator: "TrustAsia"},
+	"dNudWPfUfp39eHoWKpkcGM9pjafHKZGMmhiwRQ26RLw=": {Name: "TrustAsia log2026a", Operator: "TrustAsia"},
+	"Jbfv3qETAZPtkweXcKoyKiZiDeNayKp8dRl94LGp4GU=": {Name: "TrustAsia log2026b", Operator: "TrustAsia"},
+	"7drrgVxjITRJtHvlB3kFq9DZMUfCesUUazvFjkPptsc=": {Name: "TrustAsia HETU2027", Operator: "TrustAsia"},
+	"VzRIzG4dLA3JS2nyh9Hv5IPHolxQxTILuzrep29usEE=": {Name: "TrustAsia Luoshu2027", Operator: "TrustAsia"},
+	"cd1QREFkibQDp3c0FPKGnt4CnXEI84DXfoJshKW/fls=": {Name: "TrustAsia Luoshu2028h1", Operator: "TrustAsia"},
+	"jap0vUvSSHaUVxo2MsA8HZSVk3N5615qDROINcMzR8k=": {Name: "TrustAsia Luoshu2028h2", Operator: "TrustAsia"},
+	"zVMsH8M+555WnWLXjKJmKkfeR5AsQ2zq+JS5GDG0BXw=": {Name: "TrustAsia Taiji2028h1", Operator: "TrustAsia"},
+	"0J1XydPITy4G3x5te1QjepibtE1vlbKeTR/dmG3ySq4=": {Name: "TrustAsia Taiji2028h2", Operator: "TrustAsia"},
+
+	// Geomys
+	"Rq+GPTs+5Z+ld96oJF02sNntIqIj9GF3QSKUUu6VUF8=": {Name: "Geomys Tuscolo2026h2", Operator: "Geomys"},
+	"WW5sM4aUsllyolbIoOjdkEp26Ag92oc7AQg4KBQ87lk=": {Name: "Geomys Tuscolo2027h1", Operator: "Geomys"},
+	"1d5V7roItgyf/BjFE75qYLoARga8WVuWu0T2LMV9Ofo=": {Name: "Geomys Tuscolo2027h2", Operator: "Geomys"},
+	"TefD7+U3ZpoMsB44OPqv3PCMmoBWM55wK1iVm9FxiS4=": {Name: "Geomys Tuscolo2028h1", Operator: "Geomys"},
+	"A18eYQnn44YBqbhkHlfl9aePeIcnUy/PQlPx68mqDzk=": {Name: "Geomys Tuscolo2028h2", Operator: "Geomys"},
+	"yMaDuhp5vKPNGyZsbZ6MzSf0hFEMerHyV59nUhBYOgM=": {Name: "Geomys Trastevere2026h2", Operator: "Geomys"},
+	"F23RQr8KrLyBjUUTu9zDCtteWTJiU5KLmtfLdg/247k=": {Name: "Geomys Trastevere2027h1", Operator: "Geomys"},
+	"dZIIKK86Y1XymO0JfjR1dfm5hDwR4TkfV0QpnxyujO4=": {Name: "Geomys Trastevere2027h2", Operator: "Geomys"},
+	"j5ct6c9T2eqhZDHY6vWLWGZ8/QysT5c0VLGZaVHvlYc=": {Name: "Geomys Trastevere2028h1", Operator: "Geomys"},
+	"y6VZ4BSDyZ+U7N2er0ezmWM1bZ/1wShe6un50SqgTMc=": {Name: "Geomys Trastevere2028h2", Operator: "Geomys"},
+
+	// IPng Networks
+	"JuNkblhpISO8ND9HJDWbN5LNJFqI2BXTkzP9mRirRyM=": {Name: "IPng Networks Halloumi2026h2a", Operator: "IPng Networks"},
+	"ROgi/CurDpLu0On61pZkYCd20Bdg4IkFCckjobA/w38=": {Name: "IPng Networks Halloumi2027h1", Operator: "IPng Networks"},
+	"CRV/Yy1Gx/dtlSZUk7wPALOVrF2zorJr+wQ9ukrGOJM=": {Name: "IPng Networks Halloumi2027h2", Operator: "IPng Networks"},
+	"Goudaw/+v4G0eTnG0jEKhtbRAtTwRuIYLJ3jX14mJe8=": {Name: "IPng Networks Gouda2026h2", Operator: "IPng Networks"},
+	"Gouda43XkdHNBUnttgNV1ga2T60w23H+eI8Px8j7xLE=": {Name: "IPng Networks Gouda2027h1", Operator: "IPng Networks"},
+	"GoudaVNi2GSSp7niI2BuNOzp4xC6NPuTBXhdKc5XV+s=": {Name: "IPng Networks Gouda2027h2", Operator: "IPng Networks"},
+	"EgXQJVrBiTyuVBBwPE8Sc/yXAOErWEp/gGrcVVWAwLE=": {Name: "IPng Networks Gouda2028h1", Operator: "IPng Networks"},
+	"ANXCUqZpzf6O0sgXpi5M/O2SyHSR7pccmv3bUoh4hag=": {Name: "IPng Networks Gouda2028h2", Operator: "IPng Networks"},
+	"6+a9C+qJOkTtPzg+2/4QzZnxhphufXsmsBqEMk57934=": {Name: "IPng Networks Halloumi2028h1", Operator: "IPng Networks"},
+	"ALNWz93lJLRlXUxjZTxSUMQ04goEhRA5uv1kzlyFq2s=": {Name: "IPng Networks Halloumi2028h2", Operator: "IPng Networks"},
+
+	// Microsec, GoDaddy, HARICA
+	"KNPGjqGDY293g5DLHjiKzpOgTpFpnQdXNunGFtEf4Gc=": {Name: "Microsec Eszigno2026h2", Operator: "Microsec"},
+	"eBAmYgxXrnCeBgs/iwSfqrh6aXhhDP+YpDWqAgNwe9k=": {Name: "Microsec Eszigno2027h1", Operator: "Microsec"},
+	"GrnppF/Ct4QLH+fciv7lRpXau5p8I9NfpTclu4k6md0=": {Name: "Microsec Eszigno2027h2", Operator: "Microsec"},
+	"bdyd6YsZgQp1oXcR+tZVoOVbdYzpKkXZg27d9PznIBM=": {Name: "Microsec Eszigno2028h1", Operator: "Microsec"},
+	"2iKjSO8buzFuV+ARSkqcdAe1DxOmJTk9JtLe4joj4hY=": {Name: "Microsec Eszigno2028h2", Operator: "Microsec"},
+	"6jAGlJ1CunsD2FCB4yYsua5xil5vUDT3ePE4BU6CdFw=": {Name: "GoDaddy Aquamarine2026h2", Operator: "GoDaddy"},
+	"/cLoBbiE8/CzcwbEliJzk9OExUIiB/1Aj+4CBc6jVhY=": {Name: "GoDaddy Aquamarine2027h1", Operator: "GoDaddy"},
+	"8LDBho1KJqIqj/7ghUOplCvvi7u69tYBqyHdvnFJ/68=": {Name: "GoDaddy Aquamarine2027h2", Operator: "GoDaddy"},
+	"Nh2PNG9+2gYj4hlfNqqVGKiHKCEzvpzppruUJGPrTaY=": {Name: "GoDaddy Aquamarine2028h1", Operator: "GoDaddy"},
+	"/jwyxS3R1tXbsRUdYe6iH5EhBfIZa1UNh/as89aPnFM=": {Name: "GoDaddy Aquamarine2028h2", Operator: "GoDaddy"},
+	"g92PTAqC4jctZFmPZBgRxF27h4JAz96XF7b9cOQAZ4c=": {Name: "HARICA Selene2027h1", Operator: "HARICA"},
+	"sYdPqlxcQTingZPPo7kk2ImvyDNpOcfp+q0JVhrGpV4=": {Name: "HARICA Selene2027h2", Operator: "HARICA"},
+	"GZ9TRtShpGoaPdygptJx/Taqms3LslRJmOM+dVHZi8k=": {Name: "HARICA Selene2028h1", Operator: "HARICA"},
+	"+ZgQ1evkfhzxtCH/beNb+MHsluJeBNv8dW9r5FxlXMo=": {Name: "HARICA Selene2028h2", Operator: "HARICA"},
 }
 
 // ParseEmbeddedSCTs extracts all RFC 6962 SCTs embedded inside an X.509 certificate extension.
@@ -116,10 +179,6 @@ func ParseOCSPStapledSCTs(ocspBytes []byte, certSHA256 string) []domain.SCTRecor
 	return nil
 }
 
-// parseSCTListBytes parses an RFC 6962 SignedCertificateTimestampList:
-//
-//	opaque SerializedSCT<1..2^16-1>;
-//	struct { SerializedSCT sct_list<1..2^16-1>; } SignedCertificateTimestampList;
 func parseSCTListBytes(data []byte, certSHA256, source string) []domain.SCTRecord {
 	if len(data) < 2 {
 		return nil
@@ -146,19 +205,11 @@ func parseSCTListBytes(data []byte, certSHA256, source string) []domain.SCTRecor
 	return out
 }
 
-// parseSingleSCT decodes one RFC 6962 Section 3.2 SignedCertificateTimestamp.
-// Wire layout:
-//   - version: 1 byte (0 = v1)
-//   - log_id: 32 bytes
-//   - timestamp: 8 bytes (uint64 ms since epoch)
-//   - extensions_len: 2 bytes + extensions
-//   - hash_alg: 1 byte, sig_alg: 1 byte, sig_len: 2 bytes + sig
 func parseSingleSCT(raw []byte, certSHA256, source string) (domain.SCTRecord, bool) {
-	// Minimum valid length: 1 + 32 + 8 + 2 + 1 + 1 + 2 = 47 bytes
 	if len(raw) < 47 {
 		return domain.SCTRecord{}, false
 	}
-	version := int(raw[0]) + 1 // RFC 6962 encodes v1 as 0
+	version := int(raw[0]) + 1
 	logIDBytes := raw[1:33]
 	tsMillis := binary.BigEndian.Uint64(raw[33:41])
 	extLen := int(binary.BigEndian.Uint16(raw[41:43]))
@@ -172,8 +223,8 @@ func parseSingleSCT(raw []byte, certSHA256, source string) (domain.SCTRecord, bo
 	sigAlgStr := formatDigitallySignedAlg(hashAlg, sigAlg)
 
 	logIDB64 := base64.StdEncoding.EncodeToString(logIDBytes)
-	logName := fmt.Sprintf("CT Log (%s...)", logIDB64[:min(12, len(logIDB64))])
-	logOperator := "Unmapped Operator"
+	logName := fmt.Sprintf("Unrecognized CT Log (%s...)", logIDB64[:min(12, len(logIDB64))])
+	logOperator := "Unrecognized"
 	recognized := false
 
 	if info, ok := knownCTLogs[logIDB64]; ok {
@@ -214,23 +265,27 @@ func formatDigitallySignedAlg(hashAlg, sigAlg byte) string {
 	return fmt.Sprintf("%s-%s", s, h)
 }
 
-// EvaluateCTCompliance checks whether the combined SCTs satisfy Chrome/Apple CT policy:
-//   - Lifetime <= 180 days: at least 2 distinct logs
-//   - Lifetime > 180 days: at least 3 distinct logs (for embedded SCTs) or 2 distinct logs (TLS/OCSP)
-//   - When operators are mapped, verifies >= 2 distinct operators; otherwise requires >= 2 unique LogIDs.
+// EvaluateCTCompliance strictly checks Chrome/Apple CT policy using ONLY recognized
+// trusted CT logs from Google's official log list so fabricated dummy SCTs cannot spoof compliance:
+//   - Lifetime <= 180 days: >= 2 distinct recognized logs from >= 2 distinct operators
+//   - Lifetime > 180 days:  >= 3 distinct recognized logs from >= 2 distinct operators (embedded)
+//     or >= 2 distinct recognized logs from >= 2 distinct operators (TLS/OCSP-delivered)
 func EvaluateCTCompliance(scts []domain.SCTRecord, lifetimeDays int) (compliant bool, distinctLogs int, distinctOperators int) {
 	if len(scts) == 0 {
 		return false, 0, 0
 	}
 	logSet := make(map[string]struct{}, len(scts))
 	opSet := make(map[string]struct{}, len(scts))
+	hasNonEmbeddedTrusted := false
+
 	for _, s := range scts {
+		if !s.RecognizedLog {
+			continue // Never trust unrecognized / fabricated LogIDs for compliance!
+		}
 		logSet[s.LogIDBase64] = struct{}{}
-		if s.RecognizedLog {
-			opSet[s.LogOperator] = struct{}{}
-		} else {
-			// Treat distinct unrecognized LogIDs as distinct log instances for diversity counting.
-			opSet["log:"+s.LogIDBase64] = struct{}{}
+		opSet[s.LogOperator] = struct{}{}
+		if s.Source != "x509_embedded" {
+			hasNonEmbeddedTrusted = true
 		}
 	}
 	distinctLogs = len(logSet)
@@ -243,15 +298,7 @@ func EvaluateCTCompliance(scts []domain.SCTRecord, lifetimeDays int) (compliant 
 	if distinctLogs >= minRequired && distinctOperators >= 2 {
 		return true, distinctLogs, distinctOperators
 	}
-	// If TLS/OCSP-delivered SCTs exist, 2 distinct logs satisfy Chrome policy regardless of lifetime.
-	hasNonEmbedded := false
-	for _, s := range scts {
-		if s.Source != "x509_embedded" {
-			hasNonEmbedded = true
-			break
-		}
-	}
-	if hasNonEmbedded && distinctLogs >= 2 && distinctOperators >= 2 {
+	if hasNonEmbeddedTrusted && distinctLogs >= 2 && distinctOperators >= 2 {
 		return true, distinctLogs, distinctOperators
 	}
 	return false, distinctLogs, distinctOperators

@@ -393,3 +393,40 @@ func TestCIDRDiscoverySweepAndSSRFBlock(t *testing.T) {
 		t.Fatalf("expected cloud metadata CIDR 169.254.169.254/32 to be blocked")
 	}
 }
+
+func TestMTLSPathAndEnvConfinement(t *testing.T) {
+	pol := MTLSLoaderPolicy{
+		AllowedDir: "/etc/keypath/mtls",
+		EnvPrefix:  DefaultMTLSEnvPrefix,
+	}
+
+	// Path traversal & outside-dir files MUST fail.
+	badRefs := []string{
+		"file:/etc/passwd",
+		"file:/etc/keypath/mtls/../../etc/shadow",
+		"file:relative/client.key",
+		"env:DATABASE_URL",
+		"env:KEYPATH_JWT_SECRET",
+		"env:KEYPATH_API_KEYS",
+		"env:bad-var-name",
+		"raw-private-key-data",
+	}
+	for _, ref := range badRefs {
+		if err := ValidateMTLSSourceReferenceWithPolicy(ref, pol); err == nil {
+			t.Fatalf("expected confined mTLS policy to reject %q", ref)
+		}
+	}
+
+	// Confined file & prefixed env MUST pass.
+	goodRefs := []string{
+		"file:/etc/keypath/mtls/client.crt",
+		"file:/etc/keypath/mtls/prod/client.key",
+		"env:KEYPATH_MTLS_PROD_CERT",
+		"env:KEYPATH_MTLS_PROD_KEY",
+	}
+	for _, ref := range goodRefs {
+		if err := ValidateMTLSSourceReferenceWithPolicy(ref, pol); err != nil {
+			t.Fatalf("expected confined mTLS policy to allow %q, got %v", ref, err)
+		}
+	}
+}

@@ -1,3 +1,9 @@
+# Local development & demo stack.
+# For production deployments:
+#   - Set strong POSTGRES_PASSWORD & sslmode=require
+#   - Set KEYPATH_ENV=production, KEYPATH_AUTH_MODE=apikey (or jwt), and remove KEYPATH_ALLOW_INSECURE_NO_AUTH
+#   - Restrict KEYPATH_ALLOWED_CIDRS to approved corporate subnets
+
 services:
   postgres:
     image: postgres:17-alpine
@@ -7,7 +13,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-keypath}
       POSTGRES_DB: ${POSTGRES_DB:-keypath_discovery}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -25,14 +31,19 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      KEYPATH_ENV: production
+      KEYPATH_ENV: ${KEYPATH_ENV:-development}
+      KEYPATH_AUTH_MODE: ${KEYPATH_AUTH_MODE:-none}
+      KEYPATH_ALLOW_INSECURE_NO_AUTH: ${KEYPATH_ALLOW_INSECURE_NO_AUTH:-true}
       KEYPATH_HTTP_ADDR: ":8080"
+      KEYPATH_API_METRICS_ADDR: ":9092"
       KEYPATH_STORAGE_MODE: postgres
       DATABASE_URL: postgres://${POSTGRES_USER:-keypath}:${POSTGRES_PASSWORD:-keypath}@postgres:5432/${POSTGRES_DB:-keypath_discovery}?sslmode=disable
       KEYPATH_CORS_ORIGINS: "http://localhost:3000,http://localhost:5173"
+      KEYPATH_TRUSTED_PROXIES: "127.0.0.1/32,172.16.0.0/12,10.0.0.0/8"
+      KEYPATH_MTLS_ALLOWED_DIR: "/etc/keypath/mtls"
       KEYPATH_PROBE_TIMEOUT: "10s"
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
 
   worker:
     build:
@@ -47,6 +58,7 @@ services:
       KEYPATH_WORKER_CONCURRENCY: "8"
       KEYPATH_POLL_INTERVAL: "2s"
       KEYPATH_SCHEDULER_INTERVAL: "30s"
+      KEYPATH_MTLS_ALLOWED_DIR: "/etc/keypath/mtls"
       KEYPATH_PROBE_TIMEOUT: "10s"
     deploy:
       replicas: 2
@@ -59,7 +71,7 @@ services:
     depends_on:
       - api
     ports:
-      - "3000:80"
+      - "127.0.0.1:3000:8080"
 
   prometheus:
     image: prom/prometheus:v3.2.1
@@ -67,7 +79,7 @@ services:
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
     ports:
-      - "9091:9090"
+      - "127.0.0.1:9091:9090"
     depends_on:
       - api
       - worker

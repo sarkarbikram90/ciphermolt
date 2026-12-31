@@ -100,12 +100,22 @@ Example output:
 ### Option 3 — Local Dev Mode (Go API + Vite React)
 
 ```bash
-# Terminal 1 — API with PostgreSQL (or set KEYPATH_STORAGE_MODE=memory for ephemeral local preview)
+# Terminal 1 — API in local dev mode (production fails closed unless KEYPATH_AUTH_MODE=apikey|jwt)
+KEYPATH_ENV=development KEYPATH_ALLOW_INSECURE_NO_AUTH=true \
 KEYPATH_STORAGE_MODE=memory KEYPATH_EMBEDDED_WORKER=true go run ./cmd/api
 
 # Terminal 2 — React Dev Server (proxies /api -> localhost:8080)
 cd web && npm install && npm run dev
 ```
+
+---
+
+## Security Hardening
+
+- **Fail-Closed Production Auth:** When `KEYPATH_ENV=production`, `keypath-api` refuses to start with `KEYPATH_AUTH_MODE=none` unless `KEYPATH_ALLOW_INSECURE_NO_AUTH=true` is explicitly set. Use `KEYPATH_AUTH_MODE=apikey` or `KEYPATH_AUTH_MODE=jwt` (HS256, >=32-byte secret, mandatory `exp` claim).
+- **Zero-Secret mTLS Confinement:** `file:` mTLS references are confined inside `KEYPATH_MTLS_ALLOWED_DIR` (with symlink resolution & 64 KB cap) and `env:` references require the `KEYPATH_MTLS_` prefix; raw paths and keys are redacted in API responses.
+- **SSRF & Rate-Limit Protection:** Cloud metadata & link-local CIDRs (`169.254.0.0/16`, `fd00:ec2::254/128`, `100.100.100.200/32`) are blocked after DNS resolution; `X-Forwarded-For` is only honored from `KEYPATH_TRUSTED_PROXIES`; rate limiter evicts expired buckets and caps map growth.
+- **Hardened Containers & K8s:** Distroless non-root Go binaries, unprivileged non-root Nginx (`nginxinc/nginx-unprivileged`, port `8080`, strict CSP), separate internal Prometheus metrics port (`:9092`), and Kubernetes `NetworkPolicy` manifests in [`deploy/k8s/deployment.yaml`](deploy/k8s/deployment.yaml).
 
 ---
 

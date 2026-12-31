@@ -157,6 +157,7 @@ func (s *PostgresStore) CreateMTLSProfile(ctx context.Context, p domain.MTLSProf
 	`, p.ID, strings.TrimSpace(p.Name), p.Description, p.CertSource, p.KeySource, p.SubjectCN, p.IssuerCN, p.NotAfter, now).Scan(
 		&p.ID, &p.Name, &p.Description, &p.CertSource, &p.KeySource, &p.SubjectCN, &p.IssuerCN, &p.NotAfter, &p.CreatedAt, &p.UpdatedAt,
 	)
+	p.CertSourceRedacted = scanner.RedactSource(p.CertSource)
 	p.KeySourceID = scanner.RedactSource(p.KeySource)
 	return p, err
 }
@@ -170,6 +171,7 @@ func (s *PostgresStore) GetMTLSProfile(ctx context.Context, id uuid.UUID) (domai
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.MTLSProfile{}, ErrNotFound
 	}
+	p.CertSourceRedacted = scanner.RedactSource(p.CertSource)
 	p.KeySourceID = scanner.RedactSource(p.KeySource)
 	return p, err
 }
@@ -189,6 +191,7 @@ func (s *PostgresStore) ListMTLSProfiles(ctx context.Context) ([]domain.MTLSProf
 		if err := rows.Scan(&p.ID, &p.Name, &p.Description, &p.CertSource, &p.KeySource, &p.SubjectCN, &p.IssuerCN, &p.NotAfter, &p.CreatedAt, &p.UpdatedAt); err != nil {
 			return nil, err
 		}
+		p.CertSourceRedacted = scanner.RedactSource(p.CertSource)
 		p.KeySourceID = scanner.RedactSource(p.KeySource)
 		out = append(out, p)
 	}

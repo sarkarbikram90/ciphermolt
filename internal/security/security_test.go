@@ -115,4 +115,38 @@ func TestAuthenticatorAPIKeyAndJWTRBAC(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 for valid operator JWT, got %d: %s", rec.Code, rec.Body.String())
 	}
+
+	// 3. JWT without exp claim MUST be rejected (non-expiring token prevention).
+	noExpTok := SignHS256JWT(secret, "alice@corp.internal", RoleOperator, "keypath-idp", "keypath-api", 0)
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/discovery/cidr", nil)
+	req.Header.Set("Authorization", "Bearer "+noExpTok)
+	rec = httptest.NewRecorder()
+	opHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for JWT missing exp claim, got %d", rec.Code)
+	}
+
+	// 4. Query-string credentials MUST be rejected on non-SSE REST routes (log/Referer leak prevention).
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/targets?api_key=kp_a_secret", nil)
+	rec = httptest.NewRecorder()
+	adminHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 rejecting ?api_key on non-SSE route, got %d", rec.Code)
+	}
+
+	// 5. Query-string credentials ARE permitted strictly on /api/v1/events/stream (EventSource support).
+	sseHandler := apiAuth.AuthenticateMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/events/stream?api_key=kp_v_secret", nil)
+	rec = httptest.NewRecorder()
+	sseHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for ?api_key on SSE stream route, got %d", rec.Code)
+	}
+
+	// 6. Short JWT secret (<32 bytes) MUST be rejected.
+	if _, err := NewAuthenticator(AuthConfig{Mode: "jwt", JWTHMACSecret: "too-short-secret"}, nil); err == nil {
+		t.Fatalf("expected NewAuthenticator to reject <32-byte HS256 JWT secret")
+	}
 }

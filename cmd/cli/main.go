@@ -137,6 +137,8 @@ func runScanCmd(args []string) {
 		fmt.Printf("Loaded Enterprise CA Bundle (%d CA cert(s)) from %s\n", count, *caBundlePath)
 	}
 	if *mtlsCertSrc != "" && *mtlsKeySrc != "" {
+		// Standalone CLI executes under the invoking user's local permissions.
+		scanner.ConfigureMTLSPolicy(scanner.MTLSLoaderPolicy{AllowAny: true})
 		pair, cn, _, _, err := scanner.LoadMTLSClientCert(*mtlsCertSrc, *mtlsKeySrc)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "failed loading mTLS client certificate: %v\n", err)

@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/base64"
 	"encoding/binary"
 	"math/big"
 	"testing"
@@ -62,10 +63,10 @@ func makeTestCert(t *testing.T, cn, issuerCN string, lifetimeDays int, key *ecds
 	}
 
 	if withSCTs {
-		id1 := make([]byte, 32)
-		id2 := make([]byte, 32)
-		id3 := make([]byte, 32)
-		id1[0], id2[0], id3[0] = 0xAA, 0xBB, 0xCC
+		// Use 3 genuine Chrome-trusted LogIDs (Cloudflare Nimbus2027, DigiCert Wyvern2027h1, DigiCert Sphinx2027h1).
+		id1, _ := base64.StdEncoding.DecodeString("TGPcmOWcHauI9h6KPd6uj6tEozd7X5uUw/uhnPzBviY=")
+		id2, _ := base64.StdEncoding.DecodeString("ABpdGhwtk3W2SFV4+C9xoa5u7zl9KXyK4xV7yt7hoB4=")
+		id3, _ := base64.StdEncoding.DecodeString("RqI5Z8YNtkaHxm89+ZmUdpOmphEghFfVVefj0KHZtkY=")
 		sctList := buildTestSCTList([][]byte{id1, id2, id3}, now)
 		octets, err := asn1.Marshal(sctList)
 		if err != nil {
@@ -110,8 +111,18 @@ func TestParseCertificateAndEmbeddedSCTs(t *testing.T) {
 
 	scts := ParseEmbeddedSCTs(cert, rec.CertSHA256)
 	compliant, distinctLogs, distinctOps := EvaluateCTCompliance(scts, rec.LifetimeDays)
-	if !compliant || distinctLogs != 3 || distinctOps != 3 {
-		t.Fatalf("expected CT compliant with 3 logs/ops, got compliant=%t logs=%d ops=%d", compliant, distinctLogs, distinctOps)
+	if !compliant || distinctLogs != 3 || distinctOps != 2 {
+		t.Fatalf("expected CT compliant with 3 recognized logs across 2 operators (Cloudflare + DigiCert), got compliant=%t logs=%d ops=%d", compliant, distinctLogs, distinctOps)
+	}
+
+	// Fabricated / unrecognized LogIDs MUST NOT pass CT compliance!
+	fakeSCTs := []domain.SCTRecord{
+		{LogIDBase64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", RecognizedLog: false, Source: "x509_embedded"},
+		{LogIDBase64: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=", RecognizedLog: false, Source: "x509_embedded"},
+		{LogIDBase64: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=", RecognizedLog: false, Source: "x509_embedded"},
+	}
+	if ok, _, _ := EvaluateCTCompliance(fakeSCTs, 90); ok {
+		t.Fatalf("expected unrecognized/fabricated SCT LogIDs to fail CT compliance")
 	}
 }
 
