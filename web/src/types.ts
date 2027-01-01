@@ -485,6 +485,7 @@ export interface BlastRadiusReport {
 }
 
 export interface DashboardOverview {
+  unknown_targets: number;
   total_targets: number;
   internal_targets: number;
   public_targets: number;

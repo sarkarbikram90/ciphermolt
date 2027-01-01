@@ -1,12 +1,14 @@
-# Keypath Discovery
+# CipherMolt
 
-**Production-grade TLS 1.3, QUIC/HTTP/3, X.509 Certificate Discovery, Certificate Transparency, CycloneDX CBOM, and Dual-Plane Post-Quantum Cryptography (PQC) Assessment Platform.**
+**See where cryptography is used. Decide what needs to change. Prove you can change it safely.**
+
+CipherMolt tracks key establishment and authentication independently. Its [governance guide](docs/GOVERNANCE.md) explains service policies, dependency imports, approvals, rehearsals and evidence for production changes. Existing Keypath installations keep the same command names, module path, API routes and environment variables.
 
 Built with **Go (1.27+)**, **PostgreSQL 17**, and **React + TypeScript**.
 
 ---
 
-## Why Keypath Discovery?
+## Why CipherMolt?
 
 Most certificate and TLS scanners only probe TCP port 443 and stop at X.509 metadata. In production, modern browsers negotiate **QUIC/HTTP/3** with **hybrid post-quantum key exchange (`X25519MLKEM768`)** while server authentication remains classical (RSA-2048 / ECDSA).
 
@@ -14,7 +16,7 @@ Most certificate and TLS scanners only probe TCP port 443 and stop at X.509 meta
 - A **TCP-only scanner** misses QUIC/HTTP/3 configurations and transport divergence between TCP and UDP edges.
 - A **handshake-only PQC check** overlooks classical authentication dependencies, multi-CA edge discrepancies, key reuse across renewals, and CA/B Forum short-lived certificate deadlines.
 
-**Keypath Discovery captures all of them in a single horizontally scalable platform.**
+**CipherMolt captures all of them in a single horizontally scalable platform.**
 
 ---
 

@@ -14,6 +14,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { DashboardOverview, Exposure, Protocol, ScanRun, Target } from './types';
+import { PortfolioPage } from './pages/PortfolioPage';
 import { ServicesPage } from './pages/ServicesPage';
 import { api, setCredential, watchUpdates } from './api/client';
 import { DashboardPage } from './pages/DashboardPage';
@@ -27,6 +28,7 @@ import { EnterprisePKIPage } from './pages/EnterprisePKIPage';
 import { DiscoveryAndBlastRadiusPage } from './pages/DiscoveryAndBlastRadiusPage';
 
 type Tab =
+  | 'portfolio'
   | 'services'
   | 'dashboard'
   | 'targets'
@@ -86,7 +88,7 @@ export function App() {
         }}
       >
         <ShieldCheck className="text-cyan-400" />
-        <h1 className="text-xl font-semibold">Keypath Discovery</h1>
+        <h1 className="text-xl font-semibold">CipherMolt</h1>
         {state === 'loading' ? (
           <p>Connecting…</p>
         ) : (
@@ -212,6 +214,7 @@ function Workspace({ signOut }: { signOut: () => void }) {
 
   const navItems: { id: Tab; label: string; icon: React.ReactNode; badge?: number }[] = [
     { id: 'dashboard', label: 'Overview', icon: <LayoutDashboard className="h-4 w-4" /> },
+    { id: 'portfolio', label: 'Migration governance', icon: <ShieldCheck className="h-4 w-4" /> },
     { id: 'services', label: 'Services & rehearsals', icon: <GitCompare className="h-4 w-4" /> },
     { id: 'targets', label: 'Endpoints', icon: <Globe className="h-4 w-4" />, badge: targets.length },
     { id: 'discovery', label: 'Discovery & Blast Radius', icon: <Radar className="h-4 w-4" /> },
@@ -241,7 +244,7 @@ function Workspace({ signOut }: { signOut: () => void }) {
             <ShieldCheck className="h-5 w-5" />
           </div>
           <div>
-            <div className="text-sm font-bold tracking-tight text-white">Keypath Discovery</div>
+            <div className="text-sm font-bold tracking-tight text-white">CipherMolt</div>
             <div className="text-[10px] font-medium uppercase tracking-widest text-cyan-400">
               TLS · QUIC · PKI · Agility
             </div>
@@ -407,6 +410,7 @@ function Workspace({ signOut }: { signOut: () => void }) {
           {tab === 'certificates' && <CertificatesPage />}
           {tab === 'drift' && <DriftPage onAckChange={refreshAll} />}
           {tab === 'ct' && <CTMonitorPage targets={targets.filter((t) => t.exposure !== 'internal')} />}
+          {tab === 'portfolio' && <PortfolioPage />}
           {tab === 'services' && <ServicesPage targets={targets} />}
           {tab === 'cbom' && <CBOMPage />}
         </main>

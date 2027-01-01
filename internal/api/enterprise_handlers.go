@@ -87,7 +87,10 @@ func (s *Server) handleDeleteCABundle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid CA bundle id")
 		return
 	}
-	if err := s.repo.DeleteCABundle(r.Context(), id); errors.Is(err, store.ErrNotFound) {
+	if err := s.repo.DeleteCABundle(r.Context(), id); errors.Is(err, store.ErrConflict) {
+		writeError(w, 409, "Detach the profile from its targets before deleting it.")
+		return
+	} else if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "CA bundle not found")
 		return
 	} else if err != nil {
@@ -176,7 +179,10 @@ func (s *Server) handleDeleteMTLSProfile(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "invalid mTLS profile id")
 		return
 	}
-	if err := s.repo.DeleteMTLSProfile(r.Context(), id); errors.Is(err, store.ErrNotFound) {
+	if err := s.repo.DeleteMTLSProfile(r.Context(), id); errors.Is(err, store.ErrConflict) {
+		writeError(w, 409, "Detach the profile from its targets before deleting it.")
+		return
+	} else if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "mTLS profile not found")
 		return
 	} else if err != nil {
@@ -272,7 +278,7 @@ func (s *Server) handleCIDRDiscovery(w http.ResponseWriter, r *http.Request) {
 				EnableCT:            exposure == domain.ExposurePublic,
 				ProbeDepth:          domain.ProbeDepthStandard,
 				SampleCount:         1,
-				ScanIntervalSeconds: 3600,
+				ScanIntervalSeconds: 0,
 				Enabled:             true,
 			}
 			created, err := s.repo.CreateTarget(r.Context(), t)
@@ -407,7 +413,7 @@ func (s *Server) handleBulkImportTargets(w http.ResponseWriter, r *http.Request)
 			EnableCT:            exp == domain.ExposurePublic,
 			ProbeDepth:          domain.ProbeDepthStandard,
 			SampleCount:         1,
-			ScanIntervalSeconds: 3600,
+			ScanIntervalSeconds: 0,
 			Enabled:             true,
 		})
 		if err != nil {

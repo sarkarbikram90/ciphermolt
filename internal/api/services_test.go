@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/sarkarbikram90/keypath-discovery/internal/domain"
+	"github.com/sarkarbikram90/keypath-discovery/internal/governance"
 	"github.com/sarkarbikram90/keypath-discovery/internal/scanner"
 	"github.com/sarkarbikram90/keypath-discovery/internal/security"
 	"github.com/sarkarbikram90/keypath-discovery/internal/store"
@@ -70,7 +71,7 @@ func TestServiceRehearsal(t *testing.T) {
 		}
 		r := domain.ScanRun{ID: uuid.New(), TargetID: target.ID, StartedAt: now, CompletedAt: &now, Status: "completed", Exposure: target.Exposure,
 			Certificates: []domain.CertificateRecord{{CertSHA256: "identity"}},
-			Probes:       []domain.TransportProbe{{ID: uuid.New(), Reachable: true, Trusted: true, ProbedAt: now, LeafCertSHA256: "identity", Transport: domain.TransportTCPTLS, KeyExchangeGroup: group, KeyExchangeIsPQC: hybrid, KeyExchangeIsHybrid: hybrid}}}
+			Probes:       []domain.TransportProbe{{ID: uuid.New(), Reachable: true, Trusted: true, ProbedAt: now, LeafCertSHA256: "identity", Transport: domain.TransportTCPTLS, TLSVersion: "TLS 1.3", KeyExchangeGroup: group, KeyExchangeIsPQC: hybrid, KeyExchangeIsHybrid: hybrid}}}
 		if err := db.SaveScanRun(ctx, &r); err != nil {
 			t.Fatal(err)
 		}
@@ -108,5 +109,102 @@ func TestServiceRehearsal(t *testing.T) {
 	}
 	if read().Decision != "migrate" {
 		t.Fatal("Rehearsal cannot change current observed posture")
+	}
+
+	// A rehearsal is evidence of recovery only. Production needs separate
+	// approval, a distinct target, a deployment reference and a new run.
+	staging := v
+	proof := v.Changes[1]
+	target, err = db.CreateTarget(ctx, domain.Target{Hostname: "prod.invalid", Exposure: domain.ExposureInternal, Protocol: domain.ProtocolTLS, EnableTCP: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.Environment = "production"
+	spec.Paths[0].TargetID = target.ID
+	v = domain.Service{}
+	call("", "plan", spec, 201)
+	path := "/" + v.ID.String() + "/changes"
+	plan := proof.Plan
+	plan.Ticket = "CHG-PROD"
+	call(path, "plan", plan, 409)
+	plan.RehearsalID = proof.ID
+	call(path, "plan", plan, 201)
+	path += "/" + v.Changes[0].ID.String() + "/"
+	call(path+"approve", "approve", nil, 201)
+	failures := 0
+	metrics := domain.Attestation{Reference: "measure", Health: map[string]domain.Measurement{"modern": {Samples: 1000, Failures: &failures, TransactionOK: true, P95MS: 20}}}
+	scan(false)
+	call(path+"baseline", "plan", metrics, 201)
+	scan(true)
+	call(path+"canary", "plan", metrics, 201)
+	call(path+"verify", "approve", metrics, 409)
+	call(path+"deploy", "plan", map[string]string{"reference": "build-3"}, 201)
+	call(path+"verify", "approve", metrics, 409)
+	scan(true)
+	call(path+"verify", "plan", metrics, 403)
+	call(path+"verify", "approve", metrics, 201)
+	check := func(want int) {
+		t.Helper()
+		list, err := srv.postures(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		report := summarize(list, time.Now())
+		if report.Totals["demonstrated"] != want || report.Totals["rehearsed"] != 1 || report.Totals["production_required"] != 2 || report.Totals["median_recovery_seconds"] != 540 {
+			t.Fatal(report.Totals)
+		}
+	}
+	check(1)
+	scan(false)
+	check(0)
+	if err := governance.Reconcile(ctx, db, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	v, err = db.Revision(ctx, v.ID, v.Revision+1)
+	if err != nil || v.Changes[0].Status != "invalidated" {
+		t.Fatal(err)
+	}
+	scan(true)
+	check(0)
+	scan(false)
+	// Exception approvals never mask the underlying verdict.
+	path = "/" + v.ID.String()
+	x := domain.WaiverRequest{Rule: "group", Path: "modern", Owner: "gateway", Ticket: "EX1", Reason: "legacy client", Mitigation: "restricted route", Expires: time.Now().Add(time.Hour)}
+	call(path+"/exceptions", "approve", x, 201)
+	ex := path + "/exceptions/" + v.Exceptions[0].ID.String()
+	call(ex+"/approve", "approve", nil, 403)
+	call(ex+"/revoke", "approve", nil, 201)
+	call(path+"/exceptions", "plan", x, 201)
+	ex = path + "/exceptions/" + v.Exceptions[1].ID.String()
+	call(ex+"/approve", "approve", nil, 201)
+	task := domain.Task{Path: "modern", Rule: "group", Status: "closed", Ticket: plan.Ticket, Due: time.Now().Add(-time.Minute), Owner: "owner"}
+	call(path+"/tasks", "plan", task, 400)
+	task.Status = "assigned"
+	call(path+"/tasks", "plan", task, 201)
+	list, _ := srv.postures(ctx)
+	result := summarize(list, time.Now())
+	if result.Totals["exceptions"] != 1 || result.Totals["overdue"] != 1 || result.Totals["open"] < 2 {
+		t.Fatal(result.Totals)
+	}
+	p := v.EffectivePolicy()
+	p.Version++
+	p.MaxAgeMinutes = 15
+	call(path+"/policy", "plan", p, 403)
+	call(path+"/policy", "approve", p, 201)
+	list, _ = srv.postures(ctx)
+	if summarize(list, time.Now()).Totals["exceptions"] != 0 {
+		t.Fatal("exception survived new policy")
+	}
+	snap := domain.Inventory{Source: "cyclonedx", Scope: "gateway", Observed: time.Now(), Reference: "bom-1", Assets: []domain.Asset{{Kind: "library", Name: "libcrypto", Version: "v1"}}}
+	call(path+"/inventory", "plan", snap, 201)
+	call(path+"/inventory", "plan", snap, 409)
+	list, _ = srv.postures(ctx)
+	if len(summarize(list, time.Now()).Dependencies["library/libcrypto@v1"]) != 1 {
+		t.Fatal("missing dependency")
+	}
+	call(path+"/events", "plan", domain.Event{Kind: "deployment", Reference: "chg-12"}, 201)
+	stored, err := db.Revision(ctx, staging.ID, staging.Revision)
+	if err != nil || stored.Changes[1].Status != "verified" {
+		t.Fatal(err)
 	}
 }

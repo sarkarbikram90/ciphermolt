@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/sarkarbikram90/keypath-discovery/internal/domain"
 	"github.com/sarkarbikram90/keypath-discovery/internal/scanner"
@@ -140,6 +141,10 @@ func (s *PostgresStore) ListCABundles(ctx context.Context) ([]domain.CABundle, e
 
 func (s *PostgresStore) DeleteCABundle(ctx context.Context, id uuid.UUID) error {
 	ct, err := s.pool.Exec(ctx, `DELETE FROM ca_bundles WHERE id = $1`, id)
+	var fk *pgconn.PgError
+	if errors.As(err, &fk) && (fk.Code == "23503" || fk.Code == "23001") {
+		return ErrConflict
+	}
 	if err != nil {
 		return err
 	}
@@ -211,6 +216,10 @@ func (s *PostgresStore) ListMTLSProfiles(ctx context.Context) ([]domain.MTLSProf
 
 func (s *PostgresStore) DeleteMTLSProfile(ctx context.Context, id uuid.UUID) error {
 	ct, err := s.pool.Exec(ctx, `DELETE FROM mtls_profiles WHERE id = $1`, id)
+	var fk *pgconn.PgError
+	if errors.As(err, &fk) && (fk.Code == "23503" || fk.Code == "23001") {
+		return ErrConflict
+	}
 	if err != nil {
 		return err
 	}
@@ -270,7 +279,7 @@ func normalizeTargetDefaults(t *domain.Target) {
 		t.SampleCount = 1
 	}
 	if t.ScanIntervalSeconds < 60 {
-		t.ScanIntervalSeconds = 3600
+		t.ScanIntervalSeconds = t.Criticality.Interval()
 	}
 	if t.Tags == nil {
 		t.Tags = []string{}
@@ -406,6 +415,10 @@ func (s *PostgresStore) UpdateTarget(ctx context.Context, t domain.Target) (doma
 
 func (s *PostgresStore) DeleteTarget(ctx context.Context, id uuid.UUID) error {
 	ct, err := s.pool.Exec(ctx, `DELETE FROM targets WHERE id = $1`, id)
+	var fk *pgconn.PgError
+	if errors.As(err, &fk) && (fk.Code == "23503" || fk.Code == "23001") {
+		return ErrConflict
+	}
 	if err != nil {
 		return err
 	}
@@ -1408,17 +1421,27 @@ func (s *PostgresStore) GetDashboardOverview(ctx context.Context) (domain.Dashbo
 		)
 		SELECT quic_reachable, transport_divergence, multi_issuer_detected, ct_compliant,
 			conf_pqc_status, conf_pqc_score, auth_pqc_status, auth_pqc_score,
-			agility_score, overall_pqc_posture
-		FROM latest
+			agility_score, overall_pqc_posture,latest.started_at,t.criticality,latest.status, t.exposure='public' AND t.protocol<>'ssh' AND COALESCE(pqc_assessment_json->>'ct_status','')<>'out_of_scope'
+ FROM latest JOIN targets t ON latest.target_id=t.id
 	`)
 	if err == nil {
 		defer rows.Close()
+		now := time.Now().UTC()
 		var count, confSum, authSum, agSum int
 		for rows.Next() {
 			var quic, div, multi, ct bool
 			var confStatus, authStatus, overall string
 			var confScore, authScore, agScore int
-			if err := rows.Scan(&quic, &div, &multi, &ct, &confStatus, &confScore, &authStatus, &authScore, &agScore, &overall); err == nil {
+			var at time.Time
+			var criticality domain.Criticality
+			var status string
+			var public bool
+			if err := rows.Scan(&quic, &div, &multi, &ct, &confStatus, &confScore, &authStatus, &authScore, &agScore, &overall, &at, &criticality, &status, &public); err != nil {
+				return ov, err
+			} else {
+				if status == "failed" || at.After(now) || !now.Before(at.Add(criticality.Freshness())) {
+					continue
+				}
 				count++
 				confSum += confScore
 				authSum += authScore
@@ -1432,7 +1455,7 @@ func (s *PostgresStore) GetDashboardOverview(ctx context.Context) (domain.Dashbo
 				if multi {
 					ov.MultiIssuerCount++
 				}
-				if !ct {
+				if public && !ct {
 					ov.CTNonCompliantCount++
 				}
 				if confStatus == string(domain.ConfPQCHybridDeployed) || confStatus == string(domain.ConfPQCQuantumReadyPure) {
@@ -1443,11 +1466,19 @@ func (s *PostgresStore) GetDashboardOverview(ctx context.Context) (domain.Dashbo
 				ov.AuthenticationBreakdown[authStatus]++
 			}
 		}
+		if err := rows.Err(); err != nil {
+			return ov, err
+		}
+		for i := count; i < ov.TotalTargets; i++ {
+			ov.UnknownTarget()
+		}
 		if count > 0 {
 			ov.AvgConfidentialityPQCScore = float64(confSum) / float64(count)
 			ov.AvgAuthenticationPQCScore = float64(authSum) / float64(count)
 			ov.AvgCryptoAgilityScore = float64(agSum) / float64(count)
 		}
+	} else {
+		return ov, err
 	}
 
 	iRows, err := s.pool.Query(ctx, `SELECT COALESCE(NULLIF(issuer_cn,''), issuer_org, 'Unknown'), COUNT(*) FROM certificates WHERE is_ca = FALSE GROUP BY 1 ORDER BY 2 DESC LIMIT 12`)

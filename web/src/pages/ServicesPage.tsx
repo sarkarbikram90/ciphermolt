@@ -14,6 +14,7 @@ type Stage = {
 };
 type Change = {
   id: string;
+  controls: { max_error_bps: number; max_p95_percent: number };
   ticket: string;
   kind: string;
   expected_group?: string;
@@ -49,6 +50,8 @@ const button =
   'rounded-md bg-cyan-300 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-200 disabled:opacity-50';
 const panel = 'rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-4';
 const next: Record<string, string> = {
+  deployment_pending: 'deploy',
+  deployed: 'verify',
   planned: 'approve',
   approved: 'baseline',
   baselined: 'canary',
@@ -132,6 +135,9 @@ export function ServicesPage({ targets }: { targets: Target[] }) {
         kind,
         config,
         rollback,
+        component: fd.get('component') || undefined,
+        expected: fd.get('expected') || undefined,
+        rehearsal_id: fd.get('rehearsal') || undefined,
         expected_group: kind === 'hybrid_kex' ? fd.get('expected_group') : undefined,
         min_samples: num('samples'),
         recovery_seconds: num('limit'),
@@ -141,7 +147,8 @@ export function ServicesPage({ targets }: { targets: Target[] }) {
     } else {
       const step = next[change.status];
       path += '/' + service.id + '/changes/' + change.id + '/' + step;
-      if (step !== 'approve') {
+      if (step === 'deploy') payload = { reference: fd.get('deployment') };
+      else if (step !== 'approve') {
         const health = Object.fromEntries(
           service.coverage.paths.map((p, i) => [
             p.id,
@@ -181,8 +188,8 @@ export function ServicesPage({ targets }: { targets: Target[] }) {
         </button>
       </div>
       <p className="text-sm text-slate-400">
-        A service tracks its required paths even when observations are missing. Staging changes and recovery
-        are performed by your operator. Keypath records the results.
+        A service tracks its required paths even when observations are missing. Deployments and recovery are
+        performed by your operator. CipherMolt records the results.
       </p>
       {error && (
         <div role="alert" className="sticky top-20 z-10 rounded bg-rose-950 p-3 text-rose-200">
@@ -210,20 +217,20 @@ export function ServicesPage({ targets }: { targets: Target[] }) {
           <fieldset className="grid gap-2 text-sm">
             <legend className="mb-2 text-slate-400">Required endpoint paths · default scanner client</legend>
             {!targets.length && <p>Add an endpoint first.</p>}
-            {targets
-              .filter((t) => t.protocol !== 'ssh')
-              .map((t) => {
-                const transports =
-                  t.protocol === 'tls'
-                    ? [...(t.enable_tcp ? ['tcp_tls'] : []), ...(t.enable_quic ? ['quic_http3'] : [])]
+            {targets.map((t) => {
+              const transports =
+                t.protocol === 'tls'
+                  ? [...(t.enable_tcp ? ['tcp_tls'] : []), ...(t.enable_quic ? ['quic_http3'] : [])]
+                  : t.protocol === 'ssh'
+                    ? ['ssh']
                     : ['starttls_' + t.protocol];
-                return transports.map((tr) => (
-                  <label key={t.id + tr}>
-                    <input type="checkbox" name="paths" value={t.id + '/' + tr} /> {t.hostname}:{t.port} ·{' '}
-                    {tr} {t.mtls_profile_id ? '· mTLS' : ''}
-                  </label>
-                ));
-              })}
+              return transports.map((tr) => (
+                <label key={t.id + tr}>
+                  <input type="checkbox" name="paths" value={t.id + '/' + tr} /> {t.hostname}:{t.port} · {tr}{' '}
+                  {t.mtls_profile_id ? '· mTLS' : ''}
+                </label>
+              ));
+            })}
           </fieldset>
           <button disabled={busy || !targets.length} className={button}>
             Save service
@@ -260,7 +267,11 @@ export function ServicesPage({ targets }: { targets: Target[] }) {
             </p>
           ))}
           <details>
-            <summary className="cursor-pointer text-sm text-cyan-300">Plan a staging rehearsal</summary>
+            <summary className="cursor-pointer text-sm text-cyan-300">
+              {/^(prod|production)$/i.test(s.environment.trim())
+                ? 'Plan a production change'
+                : 'Plan a staging rehearsal'}
+            </summary>
             <form className="mt-3 grid gap-3 sm:grid-cols-3" onSubmit={(e) => void submit(e, s)}>
               <Field name="ticket" label="Change ticket" />
               <Field name="owner" label="Change owner" initial={s.owner} />
@@ -269,9 +280,20 @@ export function ServicesPage({ targets }: { targets: Target[] }) {
                 <select className={input} name="kind">
                   <option value="hybrid_kex">Hybrid key exchange</option>
                   <option value="certificate_renewal">Certificate renewal</option>
+                  <option value="key_rotation">Key rotation</option>
+                  <option value="emergency_replacement">Emergency replacement</option>
+                  <option value="ca_migration">CA migration</option>
+                  <option value="signing_migration">Handshake signature change</option>
+                  <option value="algorithm_retirement">Retire a negotiated group</option>
+                  <option value="library_upgrade">Library upgrade</option>
                 </select>
               </label>
               <Field name="expected_group" label="Approved hybrid group" initial="X25519MLKEM768" optional />
+              <Field name="component" label="Library name or retiring group" optional />
+              <Field name="expected" label="New issuer, signature, group or library version" optional />
+              {/^(prod|production)$/i.test(s.environment.trim()) && (
+                <Field name="rehearsal" label="Verified staging change ID" />
+              )}
               <Field name="config" label="Canary configuration reference" />
               <Field name="rollback" label="Recovery configuration reference" />
               <Field name="samples" label="Minimum samples per path" number initial={1000} />
@@ -303,6 +325,7 @@ export function ServicesPage({ targets }: { targets: Target[] }) {
                   {ch.approved_by || 'Separate admin approval required'}{' '}
                   {ch.expires_at && ' · Evidence expires ' + new Date(ch.expires_at).toLocaleString()}
                 </p>
+                <p className="break-all text-xs text-slate-400">Change ID {ch.id}</p>
                 {ch.stages.map((st) => (
                   <div key={st.phase}>
                     <p>
@@ -318,11 +341,15 @@ export function ServicesPage({ targets }: { targets: Target[] }) {
                 ))}
                 {step && (
                   <form key={step} className="space-y-3" onSubmit={(e) => void submit(e, s, ch)}>
-                    {step !== 'approve' && (
+                    {step === 'deploy' && (
+                      <Field name="deployment" label="Completed production deployment reference" />
+                    )}
+                    {step !== 'approve' && step !== 'deploy' && (
                       <>
                         <p className="text-xs text-slate-300">
                           Run fresh scans for every path after the last stage. Attach operator measurements.
-                          The limits are +0.1 percentage point handshake failures and +10% p95.
+                          Limits are +{ch.controls?.max_error_bps / 100} percentage points for handshake
+                          failures and +{ch.controls?.max_p95_percent}% for p95.
                         </p>
                         <Field name="reference" label="Measurement report reference" />
                         {s.coverage.paths.map((p, i) => (
@@ -344,7 +371,13 @@ export function ServicesPage({ targets }: { targets: Target[] }) {
                       </>
                     )}
                     <button disabled={busy} className={button}>
-                      {step === 'approve' ? 'Approve plan and recovery' : 'Record ' + step}
+                      {step === 'approve'
+                        ? 'Approve plan and recovery'
+                        : step === 'deploy'
+                          ? 'Record completed rollout'
+                          : step === 'verify'
+                            ? 'Verify production evidence'
+                            : 'Record ' + step}
                     </button>
                   </form>
                 )}

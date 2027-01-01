@@ -5,7 +5,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
-// Metrics exports Prometheus operational and cryptographic telemetry for Keypath Discovery.
+// Metrics exports Prometheus operational and cryptographic telemetry for CipherMolt.
 var (
 	ScansTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{

@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/sarkarbikram90/keypath-discovery/internal/domain"
+	"github.com/sarkarbikram90/keypath-discovery/internal/governance"
 	"github.com/sarkarbikram90/keypath-discovery/internal/scanner"
 	"github.com/sarkarbikram90/keypath-discovery/internal/store"
 	"github.com/sarkarbikram90/keypath-discovery/internal/telemetry"
@@ -104,6 +105,9 @@ func (r *Runner) schedulerLoop(ctx context.Context) {
 	defer ticker.Stop()
 
 	for {
+		if err := governance.Reconcile(ctx, r.repo, time.Now().UTC()); err != nil && ctx.Err() == nil {
+			r.logger.Warn("service evaluation failed", "err", err)
+		}
 		if n, err := r.repo.EnqueueDueScans(ctx); err != nil {
 			if ctx.Err() == nil {
 				r.logger.Warn("failed to enqueue due scans", "err", err)
@@ -210,7 +214,7 @@ func (r *Runner) runEndpointScan(ctx context.Context, job domain.ScanJob) error 
 		return err
 	}
 
-	prevRun, err := r.repo.GetLatestScanRun(ctx, targetID)
+	prevRun, err := r.repo.LatestAt(ctx, store.Origin{TargetID: targetID, Region: r.engine.Region(), Route: r.engine.Route()})
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		r.logger.Warn("unable to fetch previous scan run for drift comparison", "target", target.Hostname, "err", err)
 	}

@@ -1,12 +1,12 @@
-# Keypath Discovery — System Architecture
+# CipherMolt — System Architecture
 
 ## 1. Design Principles
 
-1. **Dual-Transport Parity (TCP TLS + QUIC/HTTP/3):** Modern browsers prefer HTTP/3 over QUIC (UDP) whenever advertised via `Alt-Svc` or HTTPS DNS records. Edge proxies and CDNs frequently enable hybrid post-quantum key exchange (`X25519MLKEM768`) or serve distinct certificate chains differently across TCP and QUIC listeners. Keypath Discovery probes **both** transports concurrently for every resolved IP and explicitly reports transport parity and divergence.
+1. **Dual-Transport Parity (TCP TLS + QUIC/HTTP/3):** Modern browsers prefer HTTP/3 over QUIC (UDP) whenever advertised via `Alt-Svc` or HTTPS DNS records. Edge proxies and CDNs frequently enable hybrid post-quantum key exchange (`X25519MLKEM768`) or serve distinct certificate chains differently across TCP and QUIC listeners. CipherMolt probes **both** transports concurrently for every resolved IP and explicitly reports transport parity and divergence.
 2. **Dual-Plane Post-Quantum Assessment:** Never conflate key exchange with certificate authentication. Every scan computes two independent scores and classifications:
    - **Confidentiality Plane (HNDL Protection):** Negotiated key exchange (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `MLKEM1024` vs classical ECDHE), TLS 1.3 version, HelloRetryRequest (HRR) overhead, and post-Grover symmetric AEAD margin.
    - **Authentication Plane (Identity & Trust Chain):** Server TLS handshake signature scheme (RFC 8446 §4.2.3), leaf public key algorithm, CA signature algorithms across the chain, system root trust verification, Certificate Transparency (RFC 6962) policy compliance, and CA/B Forum short-lived lifetime readiness (200d / 100d / 47d).
-3. **Zero-Secret Posture:** Keypath Discovery only inspects public wire handshakes, public X.509 certificates, public SCTs, and public CT logs. It never reads or stores private keys or session secrets.
+3. **Zero-Secret Posture:** CipherMolt only inspects public wire handshakes, public X.509 certificates, public SCTs, and public CT logs. It never reads or stores private keys or session secrets.
 4. **Horizontal Scalability with Minimal Operational Footprint:** Built on stateless Go binaries (`api`, `worker`), PostgreSQL 16/17 (`FOR UPDATE SKIP LOCKED` job queue + `LISTEN/NOTIFY` multi-replica SSE fan-out + content-addressed X.509 storage), and a React TypeScript console.
 
 ---

@@ -45,7 +45,28 @@ func SignatureMethod(source string) string {
 	}
 }
 
+// Binding keeps negotiated facts together. Comparing separate sets of certs
+// and groups would let two IPs silently exchange identities during recovery.
+type Binding struct {
+	Endpoint             string `json:"endpoint"`
+	TLS                  string `json:"tls"`
+	Cipher               string `json:"cipher"`
+	ALPN                 string `json:"alpn"`
+	TrustSource          string `json:"trust_source"`
+	MTLS                 string `json:"mtls"`
+	Group                string `json:"group"`
+	Leaf                 string `json:"leaf"`
+	SPKI                 string `json:"spki"`
+	Issuer               string `json:"issuer"`
+	Chain                string `json:"chain"`
+	Root                 string `json:"root"`
+	ServerSignature      string `json:"server_signature"`
+	CertificateSignature string `json:"certificate_signature"`
+	KeyAlgorithm         string `json:"key_algorithm"`
+}
 type PathEvidence struct {
+	Bindings []Binding `json:"bindings,omitempty"`
+	Exposure Exposure  `json:"exposure,omitempty"`
 	Path
 	Result       string              `json:"result"`
 	Trust        string              `json:"trust"`

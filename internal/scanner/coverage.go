@@ -40,12 +40,17 @@ func scanCoverage(probes []domain.TransportProbe, certs map[string]domain.Certif
 }
 
 func EvaluatePaths(paths []domain.Path, runs map[uuid.UUID]*domain.ScanRun, now time.Time, ttl time.Duration) domain.Coverage {
+	return EvaluateScoped(paths, func(p domain.Path) *domain.ScanRun { return runs[p.TargetID] }, now, ttl)
+}
+
+func EvaluateScoped(paths []domain.Path, lookup func(domain.Path) *domain.ScanRun, now time.Time, ttl time.Duration) domain.Coverage {
 	out := domain.Coverage{Required: len(paths), Paths: []domain.PathEvidence{}}
 	for _, path := range paths {
 		ev := domain.PathEvidence{Path: path, Result: "unknown", Trust: "unknown", CT: "unverified", Lifetime: "unknown"}
-		r := runs[path.TargetID]
+		r := lookup(path)
 		if r != nil {
 			ev.RunStartedAt = r.StartedAt
+			ev.Exposure = r.Exposure
 			if r.Exposure == domain.ExposureInternal || path.Transport == domain.TransportSSH {
 				ev.Policy = domain.PrivateTrustPolicy
 				ev.CT = "out_of_scope"
@@ -149,6 +154,29 @@ func evaluatePath(e *domain.PathEvidence, r *domain.ScanRun, now time.Time, ttl 
 				continue
 			}
 			found = true
+			profile := ""
+			if p.MTLSDetails != nil {
+				profile = p.MTLSDetails.ProfileUsed
+			}
+			chain := p.ChainSHA256Order
+			if len(chain) > 0 && chain[0] == p.LeafCertSHA256 {
+				chain = chain[1:]
+			}
+			binding := domain.Binding{
+				Endpoint: fmt.Sprintf("%q", []string{string(p.Transport), p.RemoteIP, fmt.Sprint(p.Port), p.Region, p.Route, clientProfile(p.ProbeProfile), p.ClientVersion}),
+				TLS:      p.TLSVersion, Cipher: p.CipherSuite, ALPN: p.NegotiatedALPN, TrustSource: p.TrustSource,
+				MTLS:  fmt.Sprintf("%t/%t/%t/%t/%s", p.RequireMTLS, p.MTLSRequested, p.MTLSRequired, p.MTLSAuthenticated, profile),
+				Group: p.KeyExchangeGroup, Leaf: c.CertSHA256, SPKI: c.SPKISHA256, Issuer: nonEmpty(c.IssuerDN, c.IssuerCN),
+				Chain: strings.Join(chain, "/"), Root: p.ChainAnalysis.RootCAName, ServerSignature: p.ServerSigScheme,
+				CertificateSignature: c.SigAlg, KeyAlgorithm: c.PubKeyAlg,
+			}
+			if !slices.Contains(e.Bindings, binding) {
+				e.Bindings = append(e.Bindings, binding)
+			}
+			if p.ChainAnalysis.SoonestExpiry != nil && !now.Before(*p.ChainAnalysis.SoonestExpiry) {
+				untrusted = true
+				e.Reasons = append(e.Reasons, "Chain validity elapsed")
+			}
 			e.Signatures = append(e.Signatures, domain.SignatureEvidence{ProbeID: p.ID, At: p.ProbedAt, Source: nonEmpty(p.ServerSigSource, "unknown"), Method: domain.SignatureMethod(p.ServerSigSource), Server: p.ServerSigScheme, Issuer: c.SigAlg, Leaf: c.CertSHA256})
 			if !c.NotAfter.IsZero() && (!now.Before(c.NotAfter) || now.Before(c.NotBefore)) {
 				untrusted = true

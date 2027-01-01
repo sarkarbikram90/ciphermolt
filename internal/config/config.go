@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// Config holds 12-factor configuration for the Keypath Discovery API & Worker services.
+// Config holds 12-factor configuration for the CipherMolt API & Worker services.
 type Config struct {
 	// Service runtime
 	Environment string
@@ -31,14 +31,14 @@ type Config struct {
 	EnableEmbeddedWork bool
 
 	// Scanner tuning & Private PKI
-	ProbeTimeout       time.Duration
-	MaxIPsPerTarget    int
-	CTQueryTimeout     time.Duration
-	CTBaseURL          string
-	RateLimitPerMin    int
-	MaxSyncScans       int
-	CustomCAFile       string // Optional default Enterprise Root CA PEM bundle path
-	MTLSAllowedDir     string // Strict directory confinement for mTLS file: sources
+	ProbeTimeout    time.Duration
+	MaxIPsPerTarget int
+	CTQueryTimeout  time.Duration
+	CTBaseURL       string
+	RateLimitPerMin int
+	MaxSyncScans    int
+	CustomCAFile    string // Optional default Enterprise Root CA PEM bundle path
+	MTLSAllowedDir  string // Strict directory confinement for mTLS file: sources
 
 	// Enterprise Network Guardrails (SSRF & CIDR scope enforcement)
 	AllowedCIDRs       []string // If non-empty, ONLY IPs inside these CIDRs may be probed
@@ -48,7 +48,8 @@ type Config struct {
 	AllowPrivateIPs    bool     // Default true for internal enterprise deployments; set false for public SaaS
 
 	// Enterprise Auth & RBAC
-	AuthMode            string // "none" (dev only), "apikey", or "jwt"
+	AuthMode            string // "none" (dev only), "apikey", "jwt", or "oidc"
+	OIDCJWKSURL         string
 	AllowInsecureNoAuth bool   // Explicit opt-in required to run AuthMode=none when KEYPATH_ENV=production
 	APIKeysRaw          string // Comma-separated "role:key" pairs
 	JWTHMACSecret       string // HS256 shared secret
@@ -96,6 +97,7 @@ func Load() Config {
 		AllowInsecureNoAuth: envBool("KEYPATH_ALLOW_INSECURE_NO_AUTH", false),
 		APIKeysRaw:          envString("KEYPATH_API_KEYS", ""),
 		JWTHMACSecret:       envString("KEYPATH_JWT_SECRET", ""),
+		OIDCJWKSURL:         envString("KEYPATH_OIDC_JWKS_URL", ""),
 		JWTIssuer:           envString("KEYPATH_JWT_ISSUER", ""),
 		JWTAudience:         envString("KEYPATH_JWT_AUDIENCE", ""),
 	}
