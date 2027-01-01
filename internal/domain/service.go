@@ -17,7 +17,16 @@ type ServiceSpec struct {
 	Dependencies     []string    `json:"dependencies,omitempty"`
 	Paths            []Path      `json:"paths"`
 }
+type Event struct {
+	Kind      string `json:"kind"`
+	Reference string `json:"reference"`
+}
 type Service struct {
+	LastEvent   *Event      `json:"event,omitempty"`
+	Controls    Policy      `json:"controls"`
+	Exceptions  []Waiver    `json:"exceptions,omitempty"`
+	Tasks       []Task      `json:"tasks,omitempty"`
+	Inventories []Inventory `json:"inventories,omitempty"`
 	ServiceSpec
 	ID         uuid.UUID `json:"id"`
 	Revision   int       `json:"revision"`
@@ -26,6 +35,9 @@ type Service struct {
 	Changes    []Change  `json:"changes"`
 }
 type Plan struct {
+	Expected        string    `json:"expected,omitempty"`
+	Component       string    `json:"component,omitempty"`
+	RehearsalID     uuid.UUID `json:"rehearsal_id,omitzero"`
 	ExpectedGroup   string    `json:"expected_group,omitempty"`
 	Ticket          string    `json:"ticket"`
 	Owner           string    `json:"owner"`
@@ -38,6 +50,10 @@ type Plan struct {
 	RecoverySeconds int       `json:"recovery_seconds"`
 }
 type Change struct {
+	Controls      Policy    `json:"controls"`
+	DeploymentRef string    `json:"deployment_ref,omitempty"`
+	DeployedAt    time.Time `json:"deployed_at,omitzero"`
+	DeployedBy    string    `json:"deployed_by,omitempty"`
 	Plan
 	ID            uuid.UUID `json:"id"`
 	PolicyVersion string    `json:"policy_version"`
@@ -60,6 +76,7 @@ type Attestation struct {
 	RecoverySeconds int                    `json:"recovery_seconds,omitempty"`
 }
 type Stage struct {
+	ComponentVersion string `json:"component_version,omitempty"`
 	Attestation
 	Phase    string    `json:"phase"`
 	At       time.Time `json:"at"`
@@ -68,4 +85,4 @@ type Stage struct {
 	Blockers []string  `json:"blockers"`
 }
 
-const RehearsalPolicy = "staging-v1"
+const RehearsalPolicy = "staging-v2"

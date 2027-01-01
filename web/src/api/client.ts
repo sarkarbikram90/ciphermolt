@@ -144,6 +144,9 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  setScheduling: (t: Target) => request('/api/v1/targets/' + t.id, {
+    method: 'PATCH', headers: { 'If-Match': t.updated_at }, body: JSON.stringify({enabled: !t.enabled}),
+  }),
   deleteTarget: (id: string) => request<void>(`/api/v1/targets/${id}`, { method: 'DELETE' }),
 
   triggerScan: (id: string, sync = true) =>

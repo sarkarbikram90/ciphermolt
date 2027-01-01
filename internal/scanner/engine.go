@@ -47,7 +47,10 @@ func NewEngine(opts EngineOptions) *Engine {
 	return &Engine{opts: opts}
 }
 
-// Policy returns the active network guardrail policy.
+// Region and Route identify this collector for comparisons with previous runs.
+func (e *Engine) Region() string { return e.opts.ProbeRegion }
+func (e *Engine) Route() string  { return e.opts.ProbeRoute }
+
 func (e *Engine) Policy() *security.NetworkPolicy {
 	return e.opts.NetworkPolicy
 }
@@ -201,6 +204,7 @@ func (e *Engine) ScanTargetWithContext(
 
 	run.TransportDivergence, run.TransportDivergenceReasons = ComputeTransportDivergence(probes, certsBySHA)
 	run.PQCAssessment = AssessDualPlanePQCWithPolicy(probes, certsBySHA, target.Exposure, target.Protocol, completed)
+	run.PQCAssessment.Region, run.PQCAssessment.Route = e.opts.ProbeRegion, e.opts.ProbeRoute
 	for i := range run.PQCAssessment.Coverage.Paths {
 		p := &run.PQCAssessment.Coverage.Paths[i]
 		p.TargetID = target.ID
@@ -359,6 +363,7 @@ func (e *Engine) failRun(run *domain.ScanRun, target domain.Target, start time.T
 	run.DurationMS = int(completed.Sub(start).Milliseconds())
 	run.ErrorMessage = msg
 	run.PQCAssessment = AssessDualPlanePQCWithPolicy(nil, nil, target.Exposure, target.Protocol, completed)
+	run.PQCAssessment.Region, run.PQCAssessment.Route = e.opts.ProbeRegion, e.opts.ProbeRoute
 	var paths []domain.Path
 	add := func(t domain.Transport) {
 		paths = append(paths, domain.Path{ID: string(t), TargetID: target.ID, Transport: t, Profile: "default", RequireMTLS: target.MTLSProfileID != nil})

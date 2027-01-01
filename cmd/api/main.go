@@ -56,6 +56,7 @@ func main() {
 		Mode:          cfg.AuthMode,
 		APIKeysRaw:    cfg.APIKeysRaw,
 		JWTHMACSecret: cfg.JWTHMACSecret,
+		OIDCJWKSURL:   cfg.OIDCJWKSURL,
 		JWTIssuer:     cfg.JWTIssuer,
 		JWTAudience:   cfg.JWTAudience,
 	}, logger)

@@ -15,7 +15,10 @@ var EnterpriseInternalSQL string
 //go:embed 000003_service_versions.sql
 var ServiceSQL string
 
+//go:embed 000004_governance.sql
+var GovernanceSQL string
+
 // All returns ordered idempotent SQL migrations to apply on startup.
 func All() []string {
-	return []string{InitSQL, EnterpriseInternalSQL, ServiceSQL}
+	return []string{InitSQL, EnterpriseInternalSQL, ServiceSQL, GovernanceSQL}
 }

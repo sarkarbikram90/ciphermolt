@@ -56,7 +56,8 @@ func PrincipalFromContext(ctx context.Context) Principal {
 
 // AuthConfig configures API authentication & RBAC.
 type AuthConfig struct {
-	Mode          string // "none", "apikey", "jwt"
+	Mode          string // "none", "apikey", "jwt", "oidc"
+	OIDCJWKSURL   string
 	APIKeysRaw    string // comma-separated "role:secret" pairs
 	JWTHMACSecret string
 	JWTIssuer     string
@@ -65,12 +66,13 @@ type AuthConfig struct {
 
 // Authenticator enforces API key or HS256 JWT authentication and RBAC role checks.
 type Authenticator struct {
-	mode      string
-	apiKeys   []apiKeyEntry
-	jwtSecret []byte
-	jwtIssuer string
-	jwtAud    string
-	logger    *slog.Logger
+	oidcVerifier tokenVerifier
+	mode         string
+	apiKeys      []apiKeyEntry
+	jwtSecret    []byte
+	jwtIssuer    string
+	jwtAud       string
+	logger       *slog.Logger
 }
 
 type apiKeyEntry struct {
@@ -127,12 +129,18 @@ func NewAuthenticator(cfg AuthConfig, logger *slog.Logger) (*Authenticator, erro
 		if len(a.apiKeys) == 0 {
 			return nil, errors.New("KEYPATH_AUTH_MODE=apikey requires at least one entry in KEYPATH_API_KEYS")
 		}
+	case "oidc":
+		verifier, err := newOIDCVerifier(a.jwtIssuer, a.jwtAud, cfg.OIDCJWKSURL)
+		if err != nil {
+			return nil, err
+		}
+		a.oidcVerifier = verifier
 	case "jwt":
 		if len(a.jwtSecret) < 32 {
 			return nil, errors.New("KEYPATH_AUTH_MODE=jwt requires KEYPATH_JWT_SECRET (>= 32 bytes for HS256)")
 		}
 	default:
-		return nil, fmt.Errorf("unsupported KEYPATH_AUTH_MODE %q (expected none, apikey, or jwt)", mode)
+		return nil, fmt.Errorf("unsupported KEYPATH_AUTH_MODE %q (expected none, apikey, jwt or oidc)", mode)
 	}
 
 	return a, nil
@@ -171,6 +179,8 @@ func (a *Authenticator) AuthenticateMiddleware(next http.Handler) http.Handler {
 		switch a.mode {
 		case "apikey":
 			principal, err = a.verifyAPIKey(r)
+		case "oidc":
+			principal, err = a.verifyOIDC(r)
 		case "jwt":
 			principal, err = a.verifyJWT(r)
 		default:
@@ -333,7 +343,7 @@ func (a *Authenticator) verifyJWT(r *http.Request) (Principal, error) {
 	if claims.Exp <= 0 {
 		return Principal{}, errors.New("JWT missing required exp claim")
 	}
-	if now > claims.Exp {
+	if now >= claims.Exp {
 		return Principal{}, errors.New("JWT expired")
 	}
 	if claims.Nbf > 0 && now < claims.Nbf {
@@ -351,8 +361,8 @@ func (a *Authenticator) verifyJWT(r *http.Request) (Principal, error) {
 		role = RoleViewer
 	}
 	sub := claims.Sub
-	if sub == "" {
-		sub = "jwt-user"
+	if strings.TrimSpace(sub) == "" || sub != strings.TrimSpace(sub) {
+		return Principal{}, errors.New("JWT requires a stable subject")
 	}
 
 	return Principal{

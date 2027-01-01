@@ -49,6 +49,7 @@ export const DashboardPage: React.FC<Props> = ({
 
   const ov = overview || {
     total_targets: 0,
+    unknown_targets: 0,
     internal_targets: 0,
     public_targets: 0,
     total_certificates: 0,
@@ -130,7 +131,7 @@ export const DashboardPage: React.FC<Props> = ({
           icon={<Radio className="h-5 w-5 text-emerald-400" />}
           label="Hybrid & estimated readiness"
           value={`${ov.hybrid_pqc_capable_targets} · ${Math.round(ov.avg_crypto_agility_score)}/100`}
-          sub={`${ov.quic_enabled_targets} QUIC/H3 · Avg estimated readiness`}
+          sub={`${ov.quic_enabled_targets} QUIC/H3 · ${ov.unknown_targets} stale, failed or missing`}
           onClick={() => onNavigate('discovery')}
         />
         <KPICard

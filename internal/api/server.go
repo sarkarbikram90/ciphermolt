@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -158,8 +159,11 @@ func (s *Server) buildRouter() *chi.Mux {
 		requireOperator := s.auth.RequireRole(security.RoleOperator)
 		requireAdmin := s.auth.RequireRole(security.RoleAdmin)
 
+		s.controls(api)
 		api.With(requireViewer).Get("/services", s.handleServices)
 		api.With(requireOperator).Post("/services", s.handleCreateService)
+		api.With(requireOperator).Post("/services/{id}/changes/{change}/deploy", s.handleChange)
+		api.With(requireAdmin).Post("/services/{id}/changes/{change}/{stage:verify}", s.handleChange)
 		api.With(requireOperator).Post("/services/{id}/changes", s.handleChange)
 		api.With(requireAdmin).Post("/services/{id}/changes/{change}/approve", s.handleChange)
 		api.With(requireOperator).Post("/services/{id}/changes/{change}/{stage:baseline|canary|rollback}", s.handleChange)
@@ -331,7 +335,7 @@ func (s *Server) handleCreateTarget(w http.ResponseWriter, r *http.Request) {
 	}
 	interval := req.ScanIntervalSeconds
 	if interval < 60 {
-		interval = 3600
+		interval = req.Criticality.Interval()
 	}
 
 	t := domain.Target{
@@ -516,7 +520,10 @@ func (s *Server) handleDeleteTarget(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid target id")
 		return
 	}
-	if err := s.repo.DeleteTarget(r.Context(), id); errors.Is(err, store.ErrNotFound) {
+	if err := s.repo.DeleteTarget(r.Context(), id); errors.Is(err, store.ErrConflict) {
+		writeError(w, 409, "Target has evidence, jobs or service references. Disable scheduling to retain its history.")
+		return
+	} else if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "target not found")
 		return
 	} else if err != nil {
@@ -548,7 +555,7 @@ func (s *Server) handleTriggerTargetScan(w http.ResponseWriter, r *http.Request)
 		}
 		defer s.releaseSyncScanSlot()
 
-		prev, _ := s.repo.GetLatestScanRun(r.Context(), id)
+		prev, _ := s.repo.LatestAt(r.Context(), store.Origin{TargetID: id, Region: s.engine.Region(), Route: s.engine.Route()})
 		pctx := s.resolveProbeContext(r.Context(), target)
 		run := s.engine.ScanTargetWithContext(r.Context(), target, "manual_sync", prev, pctx)
 		if err := s.repo.SaveScanRun(r.Context(), run); err != nil {
@@ -744,7 +751,7 @@ func (s *Server) handleInstantScan(w http.ResponseWriter, r *http.Request) {
 		target.EnableQUIC = enableQUIC
 		target.ProbeDepth = depth
 		target.SampleCount = samples
-		prevRun, _ = s.repo.GetLatestScanRun(r.Context(), existing.ID)
+		prevRun, _ = s.repo.LatestAt(r.Context(), store.Origin{TargetID: existing.ID, Region: s.engine.Region(), Route: s.engine.Route()})
 	} else if req.SaveTarget {
 		created, err := s.repo.CreateTarget(r.Context(), domain.Target{
 			Hostname:            host,
@@ -763,7 +770,7 @@ func (s *Server) handleInstantScan(w http.ResponseWriter, r *http.Request) {
 			EnableCT:            exposure == domain.ExposurePublic,
 			ProbeDepth:          depth,
 			SampleCount:         samples,
-			ScanIntervalSeconds: 3600,
+			ScanIntervalSeconds: 0,
 			Enabled:             true,
 		})
 		if err != nil {
@@ -1177,7 +1184,13 @@ func decodeJSON(r *http.Request, dst any) error {
 	defer r.Body.Close()
 	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 2<<20))
 	dec.DisallowUnknownFields()
-	return dec.Decode(dst)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return errors.New("expected a single JSON object")
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

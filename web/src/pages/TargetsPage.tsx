@@ -132,6 +132,18 @@ export const TargetsPage: React.FC<Props> = ({
     }
   };
 
+  const toggleSchedule = async (t: Target) => {
+    setBusyId(t.id);
+    try {
+      await api.setScheduling(t);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Schedule update failed');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleDelete = async (t: Target) => {
     setBusyId(t.id);
     try {
@@ -403,6 +415,7 @@ export const TargetsPage: React.FC<Props> = ({
                         </span>
                       </div>
                       <div className="text-[11px] text-slate-500">
+                        {!t.enabled && <span className="text-amber-300">Paused · </span>}
                         {t.owner_team ? `${t.owner_team} · ` : ''}
                         {t.environment || 'prod'} ·{' '}
                         {t.last_scan_at ? formatDateTime(t.last_scan_at) : 'Never scanned'}
@@ -511,6 +524,14 @@ export const TargetsPage: React.FC<Props> = ({
                             <Download className="h-3.5 w-3.5" />
                           </button>
                         )}
+                        <button
+                          className="text-xs text-cyan-300"
+                          title="Toggle future scheduled scans. Queued jobs may still complete."
+                          onClick={() => void toggleSchedule(t)}
+                          disabled={isBusy}
+                        >
+                          {t.enabled ? 'Pause' : 'Resume'}
+                        </button>
                         <button
                           onClick={() => void handleDelete(t)}
                           disabled={isBusy}

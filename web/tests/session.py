@@ -111,6 +111,19 @@ def run(browser):
     with open(download.value.path()) as data:
         service=json.load(data)
     assert service['revision'] == 3 and service['changes'][0]['status'] == 'approved'
+    page.get_by_role("button", name="Migration governance").click()
+    page.get_by_text("Service priorities").wait_for()
+    page.get_by_text("Edit service policy").click()
+    page.get_by_label("Evidence age in minutes").fill("30")
+    page.get_by_role("button", name="Publish version 2").click()
+    page.get_by_text("KP-PQC-001/v1/service-2", exact=False).wait_for()
+    with page.expect_download() as download:
+        page.get_by_role("button", name="Export portfolio").click()
+    with open(download.value.path()) as data:
+        report=json.load(data)
+    assert report["totals"]["unknown"] == 2 and report["totals"]["observed"] == 0
+    assert report["services"][0]["controls"]["max_age_minutes"] == 30
+    print("PASS migration governance, policy revision and executive export")
     print("PASS service creation, two paths, operator plan, admin approval and JSON export")
     assert not errors, errors
 

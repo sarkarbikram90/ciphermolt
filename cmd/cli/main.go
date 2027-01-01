@@ -37,7 +37,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println(`Keypath Discovery CLI — Public & Internal Enterprise TLS/QUIC, STARTTLS, SSH, PQC & Crypto-Agility Scanner
+	fmt.Println(`CipherMolt CLI — Public & Internal Enterprise TLS/QUIC, STARTTLS, SSH, PQC & Crypto-Agility Scanner
 
 Usage:
   keypath-cli scan [flags] <hostname[:port]>

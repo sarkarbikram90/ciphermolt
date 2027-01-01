@@ -41,6 +41,9 @@ type Repository interface {
 	ListMTLSProfiles(ctx context.Context) ([]domain.MTLSProfile, error)
 	DeleteMTLSProfile(ctx context.Context, id uuid.UUID) error
 
+	History(ctx context.Context, id uuid.UUID) ([]domain.Evaluation, error)
+	RecordEvaluation(ctx context.Context, e domain.Evaluation) error
+	Revision(ctx context.Context, id uuid.UUID, n int) (domain.Service, error)
 	AppendService(ctx context.Context, v domain.Service) error
 	ListServices(ctx context.Context) ([]domain.Service, error)
 
@@ -55,6 +58,7 @@ type Repository interface {
 	// Scans & Certificates
 	SaveScanRun(ctx context.Context, run *domain.ScanRun) error
 	GetScanRun(ctx context.Context, id uuid.UUID) (*domain.ScanRun, error)
+	LatestAt(ctx context.Context, origin Origin) (*domain.ScanRun, error)
 	GetLatestScanRun(ctx context.Context, targetID uuid.UUID) (*domain.ScanRun, error)
 	ListScanRuns(ctx context.Context, targetID uuid.UUID, limit int) ([]domain.ScanRun, error)
 	ListAllLatestScanRuns(ctx context.Context) ([]*domain.ScanRun, error)

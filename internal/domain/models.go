@@ -167,7 +167,7 @@ type MTLSProfile struct {
 	UpdatedAt          time.Time  `json:"updated_at"`
 }
 
-// Target defines a public or internal enterprise endpoint monitored by Keypath Discovery.
+// Target defines a public or internal enterprise endpoint monitored by CipherMolt.
 type Target struct {
 	ID                  uuid.UUID   `json:"id"`
 	Hostname            string      `json:"hostname"`
@@ -471,6 +471,8 @@ type AuthenticationAssessment struct {
 
 // DualPlanePQCAssessment explicitly separates Confidentiality (HNDL) and Authentication (Identity).
 type DualPlanePQCAssessment struct {
+	Region          string                    `json:"region,omitempty"`
+	Route           string                    `json:"route,omitempty"`
 	Coverage        Coverage                  `json:"coverage"`
 	CTStatus        string                    `json:"ct_status"`
 	PolicyVersion   string                    `json:"policy_version"`
@@ -629,6 +631,7 @@ type BlastRadiusReport struct {
 
 // DashboardOverview summarizes fleet-wide cryptographic, agility, and PQC posture.
 type DashboardOverview struct {
+	UnknownTargets             int            `json:"unknown_targets"`
 	TotalTargets               int            `json:"total_targets"`
 	InternalTargets            int            `json:"internal_targets"`
 	PublicTargets              int            `json:"public_targets"`

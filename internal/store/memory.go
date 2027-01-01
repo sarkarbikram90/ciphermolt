@@ -18,6 +18,7 @@ import (
 // and zero-dependency local previews. Production deployments use PostgresStore.
 type MemoryStore struct {
 	mu           sync.RWMutex
+	history      map[uuid.UUID][]domain.Evaluation
 	services     map[uuid.UUID][][]byte
 	caBundles    map[uuid.UUID]domain.CABundle
 	mtlsProfiles map[uuid.UUID]domain.MTLSProfile
@@ -33,6 +34,7 @@ type MemoryStore struct {
 // NewMemoryStore initializes an empty MemoryStore.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
+		history:      make(map[uuid.UUID][]domain.Evaluation),
 		services:     make(map[uuid.UUID][][]byte),
 		caBundles:    make(map[uuid.UUID]domain.CABundle),
 		mtlsProfiles: make(map[uuid.UUID]domain.MTLSProfile),
@@ -116,13 +118,12 @@ func (m *MemoryStore) DeleteCABundle(_ context.Context, id uuid.UUID) error {
 	if _, ok := m.caBundles[id]; !ok {
 		return ErrNotFound
 	}
-	delete(m.caBundles, id)
-	for tid, t := range m.targets {
+	for _, t := range m.targets {
 		if t.CABundleID != nil && *t.CABundleID == id {
-			t.CABundleID = nil
-			m.targets[tid] = t
+			return ErrConflict
 		}
 	}
+	delete(m.caBundles, id)
 	return nil
 }
 
@@ -177,13 +178,12 @@ func (m *MemoryStore) DeleteMTLSProfile(_ context.Context, id uuid.UUID) error {
 	if _, ok := m.mtlsProfiles[id]; !ok {
 		return ErrNotFound
 	}
-	delete(m.mtlsProfiles, id)
-	for tid, t := range m.targets {
+	for _, t := range m.targets {
 		if t.MTLSProfileID != nil && *t.MTLSProfileID == id {
-			t.MTLSProfileID = nil
-			m.targets[tid] = t
+			return ErrConflict
 		}
 	}
+	delete(m.mtlsProfiles, id)
 	return nil
 }
 
@@ -289,18 +289,36 @@ func (m *MemoryStore) DeleteTarget(_ context.Context, id uuid.UUID) error {
 	if _, ok := m.targets[id]; !ok {
 		return ErrNotFound
 	}
+	for _, r := range m.scans {
+		if r.TargetID == id {
+			return ErrConflict
+		}
+	}
+	for _, r := range m.drift {
+		if r.TargetID == id {
+			return ErrConflict
+		}
+	}
+	for _, r := range m.jobs {
+		if r.TargetID == id {
+			return ErrConflict
+		}
+	}
+	if len(m.ctEntries[id]) != 0 {
+		return ErrConflict
+	}
+	for _, versions := range m.services {
+		var v domain.Service
+		if err := json.Unmarshal(versions[0], &v); err != nil {
+			return err
+		}
+		for _, p := range v.Paths {
+			if p.TargetID == id {
+				return ErrConflict
+			}
+		}
+	}
 	delete(m.targets, id)
-	for sid, sr := range m.scans {
-		if sr.TargetID == id {
-			delete(m.scans, sid)
-		}
-	}
-	for did, ev := range m.drift {
-		if ev.TargetID == id {
-			delete(m.drift, did)
-		}
-	}
-	delete(m.ctEntries, id)
 	return nil
 }
 
@@ -840,7 +858,9 @@ func (m *MemoryStore) GetDashboardOverview(_ context.Context) (domain.DashboardO
 	var latestCount, confSum, authSum, agSum int
 	for tid := range m.targets {
 		sum := m.latestSummaryLocked(tid)
-		if sum == nil {
+		t := m.targets[tid]
+		if sum == nil || sum.StartedAt.After(now) || !now.Before(sum.StartedAt.Add(t.Criticality.Freshness())) || m.scans[sum.ScanRunID].Status == "failed" {
+			ov.UnknownTarget()
 			continue
 		}
 		latestCount++
@@ -856,7 +876,7 @@ func (m *MemoryStore) GetDashboardOverview(_ context.Context) (domain.DashboardO
 		if sum.MultiIssuerDetected {
 			ov.MultiIssuerCount++
 		}
-		if !sum.CTCompliant {
+		if !sum.CTCompliant && t.Exposure == domain.ExposurePublic && t.Protocol != domain.ProtocolSSH && m.scans[sum.ScanRunID].PQCAssessment.CTStatus != "out_of_scope" {
 			ov.CTNonCompliantCount++
 		}
 		if sum.ConfPQCStatus == domain.ConfPQCHybridDeployed || sum.ConfPQCStatus == domain.ConfPQCQuantumReadyPure {
